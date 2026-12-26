@@ -18,6 +18,11 @@ const PUSH = {
 const STAFF = { name: "Lina", role: "RUNNER" as const, pin: "4321" };
 const VARIANT = { variantSku: "V-1", size: "8", color: "Noir", stockQuantity: 2 };
 const PRODUCT = { sku: "P-1", name: "P", brand: "B", category: "c", variants: [VARIANT] };
+const IMPORT = {
+  mode: "UPSERT" as const,
+  dryRun: true,
+  items: [{ variantSku: "V-1", stockQuantity: 2 }],
+};
 
 function stubFetch(status: number, body: string | null) {
   const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(new Response(body, { status })));
@@ -133,6 +138,13 @@ describe("REST client", () => {
       "POST",
       "/admin/products/10/variants",
       VARIANT,
+    ],
+    [
+      "inventory import",
+      () => api.importInventory(IMPORT),
+      "POST",
+      "/admin/inventory/import",
+      IMPORT,
     ],
     [
       "variant update",

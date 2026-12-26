@@ -9,6 +9,8 @@ import type {
   Variant,
 } from "@/types/api";
 
+export { importInventory } from "@/lib/api";
+
 export const MIN_PIN_LENGTH = 4;
 export const MAX_PIN_LENGTH = 6;
 

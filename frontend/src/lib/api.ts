@@ -10,6 +10,8 @@ import type {
   CreateVariantRequest,
   DailyStatsResponse,
   HealthResponse,
+  InventoryImportRequest,
+  InventoryImportResponse,
   OutOfStockResponse,
   PatchStockRequest,
   PinLoginRequest,
@@ -35,6 +37,8 @@ import type {
 } from "@/types/api";
 
 const TIMEOUT_MS = 10_000;
+/** Jusqu'à 2000 lignes écrites dans une seule transaction. */
+const IMPORT_TIMEOUT_MS = 60_000;
 
 /** `NETWORK_ERROR` : aucune réponse exploitable (hors ligne, délai dépassé, proxy). */
 export type ClientErrorCode = ApiErrorCode | "NETWORK_ERROR";
@@ -131,6 +135,7 @@ async function request<T>(
     allowEmpty?: boolean;
     /** Endpoint public : aucun jeton envoyé, un 401 ne ferme pas la session. */
     isPublic?: boolean;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const token = options.isPublic ? undefined : loadSession()?.token;
@@ -144,7 +149,7 @@ async function request<T>(
     response = await fetch(buildUrl(path, options.query), {
       method,
       cache: "no-store",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS),
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
@@ -314,4 +319,8 @@ export function createVariant(productId: number, body: CreateVariantRequest): Pr
 
 export function updateVariant(variantId: number, body: UpdateVariantRequest): Promise<Variant> {
   return request("PATCH", `/admin/variants/${variantId}`, { body });
+}
+
+export function importInventory(body: InventoryImportRequest): Promise<InventoryImportResponse> {
+  return request("POST", "/admin/inventory/import", { body, timeoutMs: IMPORT_TIMEOUT_MS });
 }
