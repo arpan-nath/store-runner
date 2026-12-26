@@ -2,7 +2,14 @@ import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FloorView } from "@/components/FloorView";
-import { ApiClientError, createTicket, getProducts, respondToAlternative } from "@/lib/api";
+import {
+  ApiClientError,
+  cancelTicket,
+  createTicket,
+  getProducts,
+  getTickets,
+  respondToAlternative,
+} from "@/lib/api";
 import { makeProduct, makeProposal, makeTicket, makeVariant } from "./fixtures";
 import { renderApp } from "./harness";
 
@@ -14,6 +21,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     createTicket: vi.fn(),
+    cancelTicket: vi.fn(),
     respondToAlternative: vi.fn(),
   };
 });
@@ -22,6 +30,7 @@ const catalogue = { products: [makeProduct()] };
 
 beforeEach(() => {
   vi.mocked(createTicket).mockReset();
+  vi.mocked(cancelTicket).mockReset();
   vi.mocked(respondToAlternative).mockReset();
 });
 
@@ -160,5 +169,67 @@ describe("alternative proposed", () => {
       await screen.findByText("#017 : article introuvable en réserve (Air Max 90, 7.5, Noir)"),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Air Max 90, 8, Noir/)).not.toBeInTheDocument();
+  });
+});
+
+describe("one-tap cancel", () => {
+  const LATER = "2026-12-26T02:15:00.000Z";
+  const cancelButton = { name: "Annuler la demande #017" };
+
+  it("cancels a PENDING ticket and removes it from the queue", async () => {
+    vi.mocked(cancelTicket).mockResolvedValue(
+      makeTicket({ status: "CANCELLED", updatedAt: LATER, resolvedAt: LATER }),
+    );
+    renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+    await userEvent.click(await screen.findByRole("button", cancelButton));
+
+    expect(cancelTicket).toHaveBeenCalledExactlyOnceWith(100, "Camille");
+    expect(await screen.findByText("Demande #017 annulée")).toBeInTheDocument();
+    expect(screen.queryByText("#017")).not.toBeInTheDocument();
+  });
+
+  it.each(["TICKET_CONFLICT", "INVALID_TICKET_TRANSITION", "TICKET_ALREADY_RESOLVED"] as const)(
+    "explains a 409 %s and shows the refreshed status",
+    async (code) => {
+      vi.mocked(cancelTicket).mockRejectedValue(
+        new ApiClientError(409, { code, message: "conflict", timestamp: LATER }),
+      );
+      renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+      const button = await screen.findByRole("button", cancelButton);
+      vi.mocked(getTickets).mockClear();
+      vi.mocked(getTickets).mockResolvedValue({
+        storeId: 1,
+        status: "ACTIVE",
+        items: [makeTicket({ status: "FOUND", runnerName: "Alex", updatedAt: LATER })],
+      });
+      await userEvent.click(button);
+
+      expect(await screen.findByText("Le runner a déjà pris ce ticket.")).toBeInTheDocument();
+      expect(getTickets).toHaveBeenCalledWith(1, "ACTIVE");
+      expect(await screen.findByText("Trouvé")).toBeInTheDocument();
+      expect(screen.queryByRole("button", cancelButton)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps the generic message for other failures", async () => {
+    vi.mocked(cancelTicket).mockRejectedValue(new Error("boom"));
+    renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+    await userEvent.click(await screen.findByRole("button", cancelButton));
+    expect(await screen.findByText("Erreur du serveur. Réessayez.")).toBeInTheDocument();
+    expect(screen.getByText("#017")).toBeInTheDocument();
+  });
+
+  it("offers no cancel on a FOUND ticket or on another associate's ticket", async () => {
+    renderApp(<FloorView />, {
+      ...catalogue,
+      tickets: [
+        makeTicket({ status: "FOUND" }),
+        makeTicket({ id: 101, ticketNumber: 18, associateName: "Lina" }),
+      ],
+    });
+    await screen.findByText("#017");
+    await userEvent.click(screen.getByRole("button", { name: "Tout le magasin" }));
+    expect(screen.getByText("#018")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Annuler la demande/ })).not.toBeInTheDocument();
   });
 });

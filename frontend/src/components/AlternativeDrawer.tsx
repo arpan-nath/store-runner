@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useApp, useRealtime } from "@/components/AppProviders";
+import { useDialog } from "@/hooks/useDialog";
 import { getProductAlternatives } from "@/lib/api";
 import { formatTicketNumber, liveAlternatives, resolveTicketVariant } from "@/lib/domain";
 import type { Ticket, Variant } from "@/types/api";
@@ -19,7 +20,7 @@ export function AlternativeDrawer({ ticket, busy, onPropose, onClose }: Alternat
   const [items, setItems] = useState<Variant[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const panelRef = useRef<HTMLDivElement>(null);
+  const { panelRef, handleKeyDown } = useDialog(onClose);
 
   const requested = resolveTicketVariant(ticket, "requested", products);
   const productId = requested?.productId;
@@ -47,36 +48,6 @@ export function AlternativeDrawer({ ticket, busy, onPropose, onClose }: Alternat
       cancelled = true;
     };
   }, [attempt, productId, requestedVariantId]);
-
-  useEffect(() => {
-    const previous = document.activeElement;
-    panelRef.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement) previous.focus();
-    };
-  }, []);
-
-  const handleKeyDown = useCallback(
-    (event: React.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab" || !panelRef.current) return;
-      const focusable = panelRef.current.querySelectorAll<HTMLElement>("button:not(:disabled)");
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const current = document.activeElement;
-      if (event.shiftKey && (current === first || current === panelRef.current)) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && current === last) {
-        event.preventDefault();
-        first?.focus();
-      }
-    },
-    [onClose],
-  );
 
   const options = items && liveAlternatives(items, products);
 

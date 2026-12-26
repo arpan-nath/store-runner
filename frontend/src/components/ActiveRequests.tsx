@@ -14,9 +14,13 @@ import { zoneLabel } from "@/lib/i18n";
 export function ActiveRequests({
   tickets,
   associateName,
+  isCancelling,
+  onCancel,
 }: {
   tickets: LiveTicket[];
   associateName: string;
+  isCancelling: (ticketId: number) => boolean;
+  onCancel: (ticket: LiveTicket) => void;
 }) {
   const { locale, t } = useApp();
   const { products } = useRealtime();
@@ -78,6 +82,19 @@ export function ActiveRequests({
                 <div className="mt-2">
                   <StatusBadge status={ticket.status} />
                 </div>
+                {ticket.status === "PENDING" && ticket.associateName === associateName && (
+                  <button
+                    type="button"
+                    disabled={isCancelling(ticket.id)}
+                    onClick={() => onCancel(ticket)}
+                    aria-label={t("cancelRequestLabel", {
+                      number: formatTicketNumber(ticket.ticketNumber),
+                    })}
+                    className="mt-2 min-h-12 w-full rounded-lg border-2 border-neutral-300 font-semibold text-red-700 hover:border-red-700 disabled:opacity-60"
+                  >
+                    {t(isCancelling(ticket.id) ? "cancelling" : "cancelRequest")}
+                  </button>
+                )}
               </li>
             );
           })}

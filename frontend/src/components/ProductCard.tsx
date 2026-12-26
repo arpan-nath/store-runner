@@ -12,13 +12,22 @@ interface ProductCardProps {
   product: Product;
   requestStates: Readonly<Record<number, RequestState>>;
   onRequest: (product: Product, variant: Variant) => void;
+  /** Variante désignée par un scan, mise en avant. */
+  matchedVariantId?: number | null;
 }
 
 export const ProductCard = memo(function ProductCard({
   product,
   requestStates,
   onRequest,
+  matchedVariantId = null,
 }: ProductCardProps) {
+  const sorted = sortVariants(product.variants);
+  // La variante scannée passe en tête : visible sans défiler, à portée de pouce.
+  const variants = [
+    ...sorted.filter((v) => v.id === matchedVariantId),
+    ...sorted.filter((v) => v.id !== matchedVariantId),
+  ];
   return (
     <article className="rounded-2xl border border-neutral-200 bg-white p-3">
       <div className="mb-3 flex items-center gap-3">
@@ -31,13 +40,14 @@ export const ProductCard = memo(function ProductCard({
         </div>
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        {sortVariants(product.variants).map((variant) => (
+        {variants.map((variant) => (
           <VariantButton
             key={variant.id}
             product={product}
             variant={variant}
             state={requestStates[variant.id]}
             onRequest={onRequest}
+            matched={variant.id === matchedVariantId}
           />
         ))}
       </div>
@@ -50,11 +60,13 @@ function VariantButton({
   variant,
   state,
   onRequest,
+  matched,
 }: {
   product: Product;
   variant: Variant;
   state: RequestState | undefined;
   onRequest: ProductCardProps["onRequest"];
+  matched: boolean;
 }) {
   const { t } = useApp();
   const requestable = isVariantRequestable(variant);
@@ -70,10 +82,13 @@ function VariantButton({
     <button
       type="button"
       disabled={!requestable || state !== undefined}
+      aria-current={matched ? "true" : undefined}
       aria-busy={state === "sending"}
       aria-label={t(requestable ? "requestVariant" : "variantUnavailable", label)}
       onClick={() => onRequest(product, variant)}
       className={`flex min-h-16 flex-col items-start justify-center rounded-xl border-2 px-3 py-2 text-left ${
+        matched ? "col-span-full min-h-20 ring-4 ring-blue-400" : ""
+      } ${
         !requestable
           ? "cursor-not-allowed border-dashed border-neutral-300 bg-neutral-100 text-neutral-500"
           : state === "sent"
@@ -92,6 +107,11 @@ function VariantButton({
       >
         {caption}
       </span>
+      {matched && (
+        <span className="mt-1 rounded-md bg-blue-700 px-2 py-0.5 text-xs font-bold text-white">
+          {t("scannedVariant")}
+        </span>
+      )}
     </button>
   );
 }

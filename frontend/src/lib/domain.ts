@@ -82,6 +82,29 @@ export function formatElapsed(createdAt: string, nowMs: number, locale: Locale):
   return `${seconds}s`;
 }
 
+/** Durée moyenne de réponse : `48s`, `1m 12s`, ou `—` sans donnée. */
+export function formatResponseDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "—";
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+/** Le backend renvoie un ratio strict dans [0, 1] (`outOfStockCount / totalTickets`). */
+export function formatOutOfStockRate(rate: number, totalTickets: number): string {
+  if (totalTickets === 0 || !Number.isFinite(rate)) return "0%";
+  const ratio = Math.min(1, Math.max(0, rate));
+  const pct = Math.round(ratio * 100 * 10) / 10;
+  return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+}
+
+/** Jour calendaire `AAAA-MM-JJ` du magasin, sans décalage de fuseau. */
+export function formatDay(date: string, locale: Locale): string {
+  const day = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(day.getTime())) return date;
+  return new Intl.DateTimeFormat(locale, { dateStyle: "long", timeZone: "UTC" }).format(day);
+}
+
 export type ElapsedLevel = "ok" | "warning" | "late";
 
 /** Ambre dès 3 min, rouge dès 5 min. */
@@ -206,6 +229,20 @@ export function applyInventoryUpdate(
       variants: product.variants.map((v) => (v.id === updated.id ? { ...v, ...updated } : v)),
     };
   });
+}
+
+/**
+ * Insère ou actualise un produit (résultat de scan). Une variante connue plus
+ * récente que la réponse (événement WebSocket) est conservée.
+ */
+export function upsertProduct(products: readonly Product[], incoming: Product): Product[] {
+  const existing = products.find((p) => p.id === incoming.id);
+  if (!existing) return [...products, incoming];
+  const variants = incoming.variants.map((variant) => {
+    const current = existing.variants.find((v) => v.id === variant.id);
+    return current && isOlder(variant.updatedAt, current.updatedAt) ? current : variant;
+  });
+  return products.map((p) => (p.id === incoming.id ? { ...incoming, variants } : p));
 }
 
 function refreshVariant<T extends VariantWithProduct | null | undefined>(

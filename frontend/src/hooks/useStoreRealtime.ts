@@ -8,6 +8,7 @@ import {
   applyInventoryUpdate,
   isTicketTerminal,
   replaceTickets,
+  upsertProduct,
   upsertTicket,
   type LiveTicket,
 } from "@/lib/domain";
@@ -29,6 +30,8 @@ export interface StoreRealtime {
   /** Applique une réponse REST sans attendre l'événement WebSocket. */
   applyTicket: (ticket: Ticket) => void;
   applyVariant: (variant: Variant) => void;
+  /** Ajoute ou actualise un produit obtenu hors catalogue chargé (scan). */
+  applyProduct: (product: Product) => void;
   /** Événements temps réel (hors réponses REST locales). Retourne le désabonnement. */
   onTicketEvent: (listener: TicketListener) => () => void;
 }
@@ -49,6 +52,8 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
   const syncId = useRef(0);
   /** Changements reçus pendant un GET : rejoués sur l'instantané, qui peut les précéder. */
   const journal = useRef<{ tickets: Ticket[]; variants: Variant[] } | null>(null);
+  /** Produits ajoutés par scan : conservés même si `GET /products` ne les liste pas. */
+  const scannedIds = useRef(new Set<number>());
   const latestTickets = useRef<LiveTicket[]>([]);
 
   useEffect(() => {
@@ -66,6 +71,12 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
     journal.current?.variants.push(variant);
     setProducts((prev) => applyInventoryUpdate(prev, variant));
     setTickets((prev) => applyInventoryToTickets(prev, variant));
+  }, []);
+
+  const applyProduct = useCallback((product: Product) => {
+    scannedIds.current.add(product.id);
+    journal.current?.variants.push(...product.variants);
+    setProducts((prev) => upsertProduct(prev, product));
   }, []);
 
   const emit = useCallback((kind: TicketEventKind, ticket: Ticket) => {
@@ -136,7 +147,13 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
     }
     if (productsResult.status === "fulfilled") {
       const { items } = productsResult.value;
-      setProducts(pending.variants.reduce(applyInventoryUpdate, items));
+      const listed = new Set(items.map((p) => p.id));
+      setProducts((prev) =>
+        pending.variants.reduce(applyInventoryUpdate, [
+          ...items,
+          ...prev.filter((p) => scannedIds.current.has(p.id) && !listed.has(p.id)),
+        ]),
+      );
     }
     setSyncFailed(
       ticketsResult.status === "rejected" || productsResult.status === "rejected",
@@ -199,6 +216,7 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
       resync,
       applyTicket,
       applyVariant,
+      applyProduct,
       onTicketEvent,
     }),
     [
@@ -211,6 +229,7 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
       resync,
       applyTicket,
       applyVariant,
+      applyProduct,
       onTicketEvent,
     ],
   );
