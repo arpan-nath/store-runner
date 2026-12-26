@@ -49,3 +49,5 @@ app:
     vapid-public-key: ${VAPID_PUBLIC_KEY:}
     vapid-private-key: ${VAPID_PRIVATE_KEY:}
     vapid-subject: ${VAPID_SUBJECT:mailto:admin@storerunner.local}
+    # Accepte aussi les endpoints http(s) vers localhost (faux service push). Jamais en production.
+    allow-insecure-endpoints: ${PUSH_ALLOW_INSECURE_ENDPOINTS:false}

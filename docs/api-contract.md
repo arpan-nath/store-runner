@@ -792,7 +792,7 @@ Enregistre l'abonnement Web Push d'un navigateur. Upsert par `endpoint`.
 | `storeId` | number | requis, magasin existant |
 | `role` | string | requis, `RUNNER` ou `ASSOCIATE` |
 | `subscriberName` | string | optionnel, max 80 ; espaces de bord retirés, vide → `null` |
-| `endpoint` | string | requis, non vide, max 512 |
+| `endpoint` | string | requis, non vide, max 512 ; URL HTTPS d'un fournisseur Web Push autorisé (FCM, Mozilla, Apple, Windows) ; espaces de bord retirés |
 | `keys.p256dh` | string | requis, non vide, max 255 |
 | `keys.auth` | string | requis, non vide, max 255 |
 

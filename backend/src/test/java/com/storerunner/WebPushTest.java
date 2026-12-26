@@ -40,6 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -75,7 +76,11 @@ class WebPushTest extends IntegrationTest {
     // --- outils ---
 
     private String endpoint(String name) {
-        return "https://push.example/" + storeId + "/" + name;
+        return "https://fcm.googleapis.com/fcm/send/" + storeId + "/" + name;
+    }
+
+    private String endpointOfLength(int length) {
+        return endpoint("x".repeat(length - endpoint("").length()));
     }
 
     private static String subscription(Object store, String role, String subscriberJson, String endpoint) {
@@ -220,7 +225,7 @@ class WebPushTest extends IntegrationTest {
                 template.formatted(store, "\"RUNNER\"", "\"" + "x".repeat(81) + "\"", url, keys),
                 template.formatted(store, "\"RUNNER\"", "null", "null", keys),
                 template.formatted(store, "\"RUNNER\"", "null", "\"  \"", keys),
-                template.formatted(store, "\"RUNNER\"", "null", "\"" + "x".repeat(513) + "\"", keys),
+                template.formatted(store, "\"RUNNER\"", "null", "\"" + endpointOfLength(513) + "\"", keys),
                 template.formatted(store, "\"RUNNER\"", "null", url, "null"),
                 template.formatted(store, "\"RUNNER\"", "null", url, "{}"),
                 template.formatted(store, "\"RUNNER\"", "null", url, "{\"p256dh\":\"k\"}"),
@@ -236,17 +241,48 @@ class WebPushTest extends IntegrationTest {
 
     @Test
     void subscribeAcceptsTheMaximumLengths() throws Exception {
-        String longest = (endpoint("") + "x".repeat(512)).substring(0, 512);
         subscribe("""
                 {"storeId":%d,"role":"RUNNER","subscriberName":"  %s  ","endpoint":"%s",
                  "keys":{"p256dh":"%s","auth":"%s"}}"""
-                .formatted(storeId, "x".repeat(80), longest, "k".repeat(255), "a".repeat(255)))
+                .formatted(storeId, "x".repeat(80), "  " + endpointOfLength(512) + "  ", "k".repeat(255), "a".repeat(255)))
                 .andExpect(status().isCreated());
     }
 
     @Test
     void subscribeToAnUnknownStore() throws Exception {
         expectError(subscribe(subscription(999999999, "RUNNER", "null", endpoint("a"))), 404, "STORE_NOT_FOUND");
+        assertThat(subscriptionCount("a")).isZero();
+    }
+
+    // --- garde-fou SSRF (règles détaillées : PushEndpointValidatorTest) ---
+
+    @ParameterizedTest
+    @MethodSource("com.storerunner.push.PushEndpointValidatorTest#allowedEndpoints")
+    void subscribeAcceptsKnownPushServices(String url) throws Exception {
+        String unique = url + storeId;
+        subscribe(subscription(storeId, "RUNNER", "null", unique))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.endpoint").value(unique));
+    }
+
+    @ParameterizedTest
+    @MethodSource("com.storerunner.push.PushEndpointValidatorTest#rejectedEndpoints")
+    void subscribeRejectsOtherEndpoints(String url) throws Exception {
+        expectError(subscribe(subscription(storeId, "RUNNER", "null", url)), 400, "VALIDATION_ERROR");
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM push_subscriptions WHERE store_id = ?", Integer.class, storeId)).isZero();
+    }
+
+    @Test
+    void endpointIsTrimmedOnSubscribeAndUnsubscribe() throws Exception {
+        String padded = "  " + endpoint("a") + "  ";
+        subscribe(subscription(storeId, "RUNNER", "null", padded))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.endpoint").value(endpoint("a")));
+        assertThat(subscriptionCount("a")).isEqualTo(1);
+        subscribe(subscription(storeId, "RUNNER", "null", endpoint("a"))).andExpect(status().isOk());
+
+        unsubscribe("{\"endpoint\":\"" + padded + "\"}").andExpect(status().isNoContent());
         assertThat(subscriptionCount("a")).isZero();
     }
 

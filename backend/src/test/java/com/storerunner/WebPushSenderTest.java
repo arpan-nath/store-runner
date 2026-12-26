@@ -7,10 +7,15 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.storerunner.config.PushProperties;
 import com.storerunner.domain.PushRole;
 import com.storerunner.domain.PushSubscription;
+import com.storerunner.push.PushEndpointValidator;
 import com.storerunner.push.PushNotificationPayload;
 import com.storerunner.push.PushSendResult;
 import com.storerunner.push.WebPushSender;
@@ -18,9 +23,14 @@ import com.storerunner.support.IntegrationTest;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -36,7 +46,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
@@ -49,15 +61,20 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * VAPID activé et envoi réel vers un faux service push local. Le message est déchiffré avec la seule
  * cryptographie du JDK (RFC 8291), indépendamment de la bibliothèque d'envoi.
  */
+@TestPropertySource(properties = "app.push.allow-insecure-endpoints=true")
 class WebPushSenderTest extends IntegrationTest {
 
     private static final KeyPair VAPID = p256();
@@ -109,6 +126,10 @@ class WebPushSenderTest extends IntegrationTest {
 
     private PushSubscription subscription() {
         return subscription(origin() + "/abonne", base64(raw(browser.getPublic())));
+    }
+
+    private WebPushSender sender(PushProperties properties) {
+        return new WebPushSender(properties, mapper, new PushEndpointValidator(properties));
     }
 
     @Test
@@ -167,15 +188,89 @@ class WebPushSenderTest extends IntegrationTest {
     @Test
     void missingOrInvalidVapidKeysNeverCrash() {
         for (PushProperties disabled : new PushProperties[] {
-            new PushProperties(null, null, null),
-            new PushProperties("", "  ", ""),
-            new PushProperties(PUBLIC_KEY, " ", null),
-            new PushProperties(" ", PRIVATE_KEY, null)}) {
+            new PushProperties(null, null, null, true),
+            new PushProperties("", "  ", "", true),
+            new PushProperties(PUBLIC_KEY, " ", null, true),
+            new PushProperties(" ", PRIVATE_KEY, null, true)}) {
             assertThat(disabled.enabled()).isFalse();
-            assertThat(new WebPushSender(disabled, mapper).send(subscription(), PAYLOAD)).isEqualTo(PushSendResult.SKIPPED);
+            assertThat(sender(disabled).send(subscription(), PAYLOAD)).isEqualTo(PushSendResult.SKIPPED);
         }
-        PushProperties invalid = new PushProperties("abc", "def", null);
-        assertThat(new WebPushSender(invalid, mapper).send(subscription(), PAYLOAD)).isEqualTo(PushSendResult.SKIPPED);
+        PushProperties invalid = new PushProperties("abc", "def", null, true);
+        assertThat(sender(invalid).send(subscription(), PAYLOAD)).isEqualTo(PushSendResult.SKIPPED);
+        assertThat(received).isEmpty();
+    }
+
+    // --- garde-fou SSRF, avec la configuration de production ---
+
+    /**
+     * Le client HTTP consulte ce sélecteur avant toute connexion : il note la destination et la détourne vers un
+     * port local fermé, si bien qu'aucun test ne sort de la machine.
+     */
+    private static final class RecordingProxySelector extends ProxySelector {
+
+        final List<URI> attempts = new CopyOnWriteArrayList<>();
+
+        @Override
+        public List<Proxy> select(URI uri) {
+            attempts.add(uri);
+            return List.of(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(InetAddress.getLoopbackAddress(), 1)));
+        }
+
+        @Override
+        public void connectFailed(URI uri, SocketAddress address, IOException e) {}
+    }
+
+    private WebPushSender strictSender(RecordingProxySelector network) {
+        ProxySelector previous = ProxySelector.getDefault();
+        ProxySelector.setDefault(network);
+        try {
+            return sender(new PushProperties(PUBLIC_KEY, PRIVATE_KEY, null, false));
+        } finally {
+            ProxySelector.setDefault(previous);
+        }
+    }
+
+    private PushSubscription storedSubscription(String endpoint) {
+        PushSubscription stored = subscription(endpoint, base64(raw(browser.getPublic())));
+        ReflectionTestUtils.setField(stored, "id", 4242L);
+        return stored;
+    }
+
+    /** Témoin : sans lui, l'absence de tentative dans les tests suivants ne prouverait rien. */
+    @Test
+    void allowedEndpointIsContacted() {
+        RecordingProxySelector network = new RecordingProxySelector();
+        strictSender(network).send(storedSubscription("https://fcm.googleapis.com/fcm/send/abc"), PAYLOAD);
+        assertThat(network.attempts).extracting(URI::getHost).contains("fcm.googleapis.com");
+    }
+
+    @ParameterizedTest
+    @MethodSource("com.storerunner.push.PushEndpointValidatorTest#rejectedEndpoints")
+    void forbiddenStoredEndpointIsNeverContacted(String endpoint) {
+        RecordingProxySelector network = new RecordingProxySelector();
+        WebPushSender strict = strictSender(network);
+        Logger logger = (Logger) LoggerFactory.getLogger(WebPushSender.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            assertThat(strict.send(storedSubscription(endpoint), PAYLOAD)).isEqualTo(PushSendResult.FAILED);
+        } finally {
+            logger.detachAppender(logs);
+        }
+
+        assertThat(network.attempts).isEmpty();
+        assertThat(logs.list).singleElement().satisfies(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.WARN);
+            assertThat(event.getFormattedMessage()).contains("4242").doesNotContain(endpoint);
+            assertThat(event.getThrowableProxy()).isNull();
+        });
+    }
+
+    @Test
+    void localServerIsNotContactedByDefault() {
+        WebPushSender strict = sender(new PushProperties(PUBLIC_KEY, PRIVATE_KEY, null, false));
+        assertThat(strict.send(subscription(), PAYLOAD)).isEqualTo(PushSendResult.FAILED);
         assertThat(received).isEmpty();
     }
 

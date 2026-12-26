@@ -37,12 +37,14 @@ public class WebPushSender implements PushSender {
     private static final int TTL_SECONDS = (int) Duration.ofHours(1).toSeconds();
 
     private final ObjectMapper mapper;
+    private final PushEndpointValidator endpoints;
     /** {@code null} : Web Push non configuré, ou clés inutilisables. */
     private final RequestFactory requests;
     private final HttpClient http;
 
-    public WebPushSender(PushProperties properties, ObjectMapper mapper) {
+    public WebPushSender(PushProperties properties, ObjectMapper mapper, PushEndpointValidator endpoints) {
         this.mapper = mapper;
+        this.endpoints = endpoints;
         this.requests = requestFactory(properties);
         this.http = requests == null ? null : HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
     }
@@ -67,6 +69,10 @@ public class WebPushSender implements PushSender {
     public PushSendResult send(PushSubscription subscription, PushNotificationPayload payload) {
         if (requests == null) {
             return PushSendResult.SKIPPED;
+        }
+        if (!endpoints.isAllowed(subscription.getEndpoint())) {
+            log.warn("Endpoint non autorisé pour l'abonnement {} : aucun envoi", subscription.getId());
+            return PushSendResult.FAILED;
         }
         try {
             int status = http.send(request(subscription, payload), BodyHandlers.discarding()).statusCode();

@@ -2,9 +2,13 @@ package com.storerunner.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
-/** Clés VAPID en base64url. Une clé absente ou vide vaut {@code null} et désactive Web Push. */
+/**
+ * Clés VAPID en base64url. Une clé absente ou vide vaut {@code null} et désactive Web Push.
+ * {@code allowInsecureEndpoints} ouvre l'envoi vers la machine locale : réservé aux tests.
+ */
 @ConfigurationProperties("app.push")
-public record PushProperties(String vapidPublicKey, String vapidPrivateKey, String vapidSubject) {
+public record PushProperties(
+        String vapidPublicKey, String vapidPrivateKey, String vapidSubject, boolean allowInsecureEndpoints) {
 
     private static final String DEFAULT_SUBJECT = "mailto:admin@storerunner.local";
 

@@ -2,6 +2,7 @@ package com.storerunner.service;
 
 import com.storerunner.domain.PushSubscription;
 import com.storerunner.error.ApiException;
+import com.storerunner.push.PushEndpointValidator;
 import com.storerunner.repository.PushSubscriptionRepository;
 import com.storerunner.repository.StoreRepository;
 import com.storerunner.web.dto.PushSubscribeRequest;
@@ -23,19 +24,24 @@ public class PushSubscriptionService {
 
     private final StoreRepository stores;
     private final PushSubscriptionRepository subscriptions;
+    private final PushEndpointValidator endpoints;
     private final Clock clock;
     private final TransactionTemplate transaction;
 
-    public PushSubscriptionService(StoreRepository stores, PushSubscriptionRepository subscriptions, Clock clock,
-            PlatformTransactionManager transactionManager) {
+    public PushSubscriptionService(StoreRepository stores, PushSubscriptionRepository subscriptions,
+            PushEndpointValidator endpoints, Clock clock, PlatformTransactionManager transactionManager) {
         this.stores = stores;
         this.subscriptions = subscriptions;
+        this.endpoints = endpoints;
         this.clock = clock;
         this.transaction = new TransactionTemplate(transactionManager);
     }
 
     /** Upsert par endpoint. Si une requête concurrente vient de le créer, la seconde tentative le met à jour. */
     public Result subscribe(PushSubscribeRequest request) {
+        if (!endpoints.isAllowed(request.endpoint())) {
+            throw ApiException.validation("endpoint : service Web Push non autorisé");
+        }
         try {
             return transaction.execute(status -> upsert(request));
         } catch (DataIntegrityViolationException e) {

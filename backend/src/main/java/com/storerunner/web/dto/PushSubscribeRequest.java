@@ -6,7 +6,10 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 
-/** {@code subscriberName} est normalisé avant validation : espaces retirés, vide ramené à {@code null}. */
+/**
+ * Normalisé avant validation : espaces de bord retirés de {@code subscriberName} (vide ramené à {@code null})
+ * et de {@code endpoint}.
+ */
 public record PushSubscribeRequest(
         @NotNull(message = "requis") Long storeId,
         @NotNull(message = "requis") PushRole role,
@@ -16,6 +19,7 @@ public record PushSubscribeRequest(
 
     public PushSubscribeRequest {
         subscriberName = subscriberName == null || subscriberName.isBlank() ? null : subscriberName.strip();
+        endpoint = endpoint == null ? null : endpoint.strip();
     }
 
     public record Keys(
