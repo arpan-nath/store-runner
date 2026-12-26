@@ -76,4 +76,20 @@ describe("service worker notification click", () => {
     await click();
     expect(openWindow).toHaveBeenLastCalledWith("https://store.example.com/");
   });
+
+  it.each([
+    ["https://store.example.com/runner", "https://store.example.com/runner"],
+    ["/stats", "https://store.example.com/stats"],
+  ])("keeps the same-origin target %s", async (url, expected) => {
+    await click(url);
+    expect(openWindow).toHaveBeenLastCalledWith(expected);
+  });
+
+  it.each(["https://evil.com", "//evil.com", "javascript:alert(1)"])(
+    "blocks the open redirect %s and falls back to /",
+    async (url) => {
+      await click(url);
+      expect(openWindow).toHaveBeenLastCalledWith("https://store.example.com/");
+    },
+  );
 });

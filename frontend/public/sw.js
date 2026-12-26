@@ -29,10 +29,14 @@ self.addEventListener("push", (event) => {
 });
 
 function resolveTarget(url) {
+  const fallback = new URL("/", self.location.origin);
   try {
-    return new URL(url, self.location.origin);
+    const parsed = new URL(url, self.location.origin);
+    // Bloque les redirections ouvertes (https://evil.com, //evil.com, javascript:…).
+    if (parsed.origin !== self.location.origin) return fallback;
+    return parsed;
   } catch {
-    return new URL("/", self.location.origin);
+    return fallback;
   }
 }
 

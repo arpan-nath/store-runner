@@ -90,10 +90,11 @@ export function formatResponseDuration(seconds: number | null): string {
   return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
 }
 
-/** Accepte un ratio (0 à 1) ou un pourcentage déjà calculé (> 1). */
+/** Le backend renvoie un ratio strict dans [0, 1] (`outOfStockCount / totalTickets`). */
 export function formatOutOfStockRate(rate: number, totalTickets: number): string {
   if (totalTickets === 0 || !Number.isFinite(rate)) return "0%";
-  const pct = Math.round((rate <= 1 ? rate * 100 : rate) * 10) / 10;
+  const ratio = Math.min(1, Math.max(0, rate));
+  const pct = Math.round(ratio * 100 * 10) / 10;
   return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
 }
 

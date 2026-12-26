@@ -40,9 +40,12 @@ export function ScannerModal({
     if (!value.trim() || inFlight.current) return;
     inFlight.current = true;
     setSearching(true);
-    await onCode(value.trim());
-    inFlight.current = false;
-    setSearching(false);
+    try {
+      await onCode(value.trim());
+    } finally {
+      inFlight.current = false;
+      setSearching(false);
+    }
     // Toujours ouvert (code inconnu) : la saisie suivante remplace la précédente.
     inputRef.current?.select();
   };

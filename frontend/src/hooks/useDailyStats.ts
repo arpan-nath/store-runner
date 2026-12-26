@@ -21,6 +21,7 @@ export function useDailyStats(storeId: number): DailyStats {
   const inFlight = useRef(false);
   const queued = useRef(false);
   const requested = useRef(false);
+  const mounted = useRef(true);
 
   /** Une rafale d'événements pendant un GET ne déclenche qu'une seule relecture. */
   const refresh = useCallback(async () => {
@@ -29,17 +30,28 @@ export function useDailyStats(storeId: number): DailyStats {
     inFlight.current = true;
     setRefreshing(true);
     while (queued.current) {
+      if (!mounted.current) break;
       queued.current = false;
       try {
-        setStats(await getDailyStats(storeId));
+        const next = await getDailyStats(storeId);
+        if (!mounted.current) break;
+        setStats(next);
         setFailed(false);
       } catch {
+        if (!mounted.current) break;
         setFailed(true);
       }
     }
     inFlight.current = false;
-    setRefreshing(false);
+    if (mounted.current) setRefreshing(false);
   }, [storeId]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (requested.current && connection !== "connected") return;
