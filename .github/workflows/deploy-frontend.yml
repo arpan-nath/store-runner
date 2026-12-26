@@ -62,4 +62,5 @@ jobs:
           accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: frontend
           packageManager: npm
+          wranglerVersion: "4"
           command: deploy
