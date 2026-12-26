@@ -1,0 +1,292 @@
+package com.storerunner.service;
+
+import com.storerunner.domain.ProductVariant;
+import com.storerunner.domain.Ticket;
+import com.storerunner.domain.TicketAction;
+import com.storerunner.domain.TicketAction.Decision;
+import com.storerunner.domain.TicketStatus;
+import com.storerunner.error.ApiException;
+import com.storerunner.error.ErrorCode;
+import com.storerunner.realtime.StoreEventPublisher;
+import com.storerunner.repository.ProductVariantRepository;
+import com.storerunner.repository.StoreRepository;
+import com.storerunner.repository.TicketRepository;
+import com.storerunner.web.dto.CreateTicketRequest;
+import com.storerunner.web.dto.OutOfStockResponse;
+import com.storerunner.web.dto.TicketListResponse;
+import com.storerunner.web.dto.TicketResponse;
+import com.storerunner.web.dto.TicketSummary;
+import com.storerunner.web.dto.TicketVariantResponse;
+import com.storerunner.web.dto.VariantResponse;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/**
+ * Cycle de vie des tickets. Ordre des verrous, identique partout pour éviter les interblocages :
+ * magasin, puis variante, puis ticket. L'isolation READ COMMITTED (application.yml) garantit que les
+ * lectures faites après l'attente d'un verrou voient ce que le gagnant vient de committer.
+ */
+@Service
+public class TicketService {
+
+    private static final String ACTIVE = "ACTIVE";
+    private static final int MAX_NUMBER_ATTEMPTS = 5;
+
+    private final StoreRepository stores;
+    private final ProductVariantRepository variants;
+    private final TicketRepository tickets;
+    private final TicketNumberAllocator numbers;
+    private final StoreEventPublisher events;
+    private final Clock clock;
+    private final TransactionTemplate transaction;
+
+    public TicketService(StoreRepository stores, ProductVariantRepository variants, TicketRepository tickets,
+            TicketNumberAllocator numbers, StoreEventPublisher events, Clock clock,
+            PlatformTransactionManager transactionManager) {
+        this.stores = stores;
+        this.variants = variants;
+        this.tickets = tickets;
+        this.numbers = numbers;
+        this.events = events;
+        this.clock = clock;
+        this.transaction = new TransactionTemplate(transactionManager);
+    }
+
+    // --- lecture ---
+
+    @Transactional(readOnly = true)
+    public TicketListResponse list(long storeId, String status) {
+        Set<TicketStatus> statuses = parseStatus(status);
+        if (!stores.existsById(storeId)) {
+            throw ApiException.storeNotFound(storeId);
+        }
+        return new TicketListResponse(storeId, status,
+                toResponses(tickets.findByStoreIdAndStatusInOrderByCreatedAtAscIdAsc(storeId, statuses)));
+    }
+
+    private static Set<TicketStatus> parseStatus(String status) {
+        if (ACTIVE.equals(status)) {
+            return TicketStatus.ACTIVE;
+        }
+        try {
+            return Set.of(TicketStatus.valueOf(status));
+        } catch (IllegalArgumentException e) {
+            throw ApiException.validation("Statut inconnu : " + status + ".");
+        }
+    }
+
+    // --- création ---
+
+    /** Chaque tentative a sa propre transaction : une violation d'unicité condamne la transaction en cours. */
+    public TicketResponse create(CreateTicketRequest request) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return transaction.execute(status -> createOnce(request));
+            } catch (DataIntegrityViolationException e) {
+                if (attempt == MAX_NUMBER_ATTEMPTS || !isTicketNumberCollision(e)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private TicketResponse createOnce(CreateTicketRequest request) {
+        long storeId = request.storeId();
+        stores.findByIdForUpdate(storeId).orElseThrow(() -> ApiException.storeNotFound(storeId));
+        ProductVariant variant = lockVariantOfStore(request.requestedVariantId(), storeId);
+        requireRequestable(variant);
+
+        Ticket ticket = tickets.saveAndFlush(new Ticket(storeId, numbers.next(storeId), variant.getId(),
+                request.associateName(), request.zoneLabel(), clock.instant()));
+        TicketResponse response = toResponse(ticket);
+        events.ticketCreated(response);
+        return response;
+    }
+
+    private static boolean isTicketNumberCollision(DataIntegrityViolationException e) {
+        String cause = String.valueOf(e.getMostSpecificCause().getMessage());
+        return cause.toLowerCase(Locale.ROOT).contains("uk_tickets_store_number");
+    }
+
+    // --- actions ---
+
+    @Transactional
+    public TicketResponse found(long ticketId, String runnerName) {
+        return simpleTransition(ticketId, TicketAction.FOUND, runnerName);
+    }
+
+    @Transactional
+    public TicketResponse complete(long ticketId, String runnerName) {
+        return simpleTransition(ticketId, TicketAction.COMPLETE, runnerName);
+    }
+
+    private TicketResponse simpleTransition(long ticketId, TicketAction action, String runnerName) {
+        Ticket ticket = load(ticketId);
+        if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
+            return toResponse(ticket);
+        }
+        Instant now = clock.instant();
+        Instant resolvedAt = action.target().isTerminal() ? now : null;
+        int updated = tickets.transition(
+                ticketId, ticket.getStatus(), action.target(), runnerName, resolvedAt, now);
+        return updated == 0 ? toResponse(afterLostRace(ticketId, action)) : publishUpdated(ticketId);
+    }
+
+    @Transactional
+    public OutOfStockResponse outOfStock(long ticketId, String runnerName) {
+        TicketAction action = TicketAction.OUT_OF_STOCK;
+        Ticket ticket = load(ticketId);
+        if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
+            return replayedOutOfStock(ticket);
+        }
+        long variantId = ticket.getStatus() == TicketStatus.ALTERNATIVE_ACCEPTED
+                ? ticket.getAlternativeVariantId()
+                : ticket.getRequestedVariantId();
+        lockVariantOfStore(variantId, ticket.getStoreId());
+
+        Instant now = clock.instant();
+        if (tickets.transition(ticketId, ticket.getStatus(), action.target(), runnerName, now, now) == 0) {
+            return replayedOutOfStock(afterLostRace(ticketId, action));
+        }
+        variants.markOutOfStock(variantId, now);
+
+        TicketResponse updated = publishUpdated(ticketId);
+        VariantResponse variant = VariantResponse.from(loadVariant(variantId));
+        events.inventoryUpdated(ticket.getStoreId(), variant);
+        return new OutOfStockResponse(updated.ticket(), variant);
+    }
+
+    /**
+     * Le schéma ne mémorise pas quelle variante a été mise à 0. Sans alternative, c'est la variante
+     * demandée. Sinon, les deux écritures partagent le même instant, ce qui désigne la variante tant
+     * qu'elle n'a pas été modifiée depuis ; à défaut, on retient celle qui est encore indisponible.
+     */
+    private OutOfStockResponse replayedOutOfStock(Ticket ticket) {
+        ProductVariant zeroed = loadVariant(ticket.getRequestedVariantId());
+        if (ticket.getAlternativeVariantId() != null) {
+            ProductVariant alternative = loadVariant(ticket.getAlternativeVariantId());
+            boolean requestedMatches = zeroed.getUpdatedAt().equals(ticket.getResolvedAt());
+            boolean alternativeMatches = alternative.getUpdatedAt().equals(ticket.getResolvedAt());
+            boolean onlyAlternativeUnavailable = zeroed.isRequestable() && !alternative.isRequestable();
+            if (!requestedMatches && (alternativeMatches || onlyAlternativeUnavailable)) {
+                zeroed = alternative;
+            }
+        }
+        return new OutOfStockResponse(TicketSummary.from(ticket), VariantResponse.from(zeroed));
+    }
+
+    @Transactional
+    public TicketResponse proposeAlternative(long ticketId, String runnerName, long alternativeVariantId) {
+        TicketAction action = TicketAction.PROPOSE_ALTERNATIVE;
+        Ticket ticket = load(ticketId);
+        if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
+            return replayedProposal(ticket, alternativeVariantId);
+        }
+        ProductVariant alternative = lockVariantOfStore(alternativeVariantId, ticket.getStoreId());
+        Long requestedProductId = variants.findProductId(ticket.getRequestedVariantId()).orElseThrow();
+        if (alternativeVariantId == ticket.getRequestedVariantId()
+                || !requestedProductId.equals(alternative.getProduct().getId())) {
+            throw new ApiException(ErrorCode.ALTERNATIVE_INVALID,
+                    "L'alternative doit être une autre variante du même produit.");
+        }
+        requireRequestable(alternative);
+
+        int updated = tickets.proposeAlternative(
+                ticketId, ticket.getStatus(), alternativeVariantId, runnerName, clock.instant());
+        return updated == 0
+                ? replayedProposal(afterLostRace(ticketId, action), alternativeVariantId)
+                : publishUpdated(ticketId);
+    }
+
+    /** Une proposition en cours n'est un rejeu que si elle porte sur la même alternative (§3.2). */
+    private TicketResponse replayedProposal(Ticket ticket, long alternativeVariantId) {
+        if (!Objects.equals(ticket.getAlternativeVariantId(), alternativeVariantId)) {
+            throw TicketAction.PROPOSE_ALTERNATIVE.rejection(ticket.getStatus());
+        }
+        return toResponse(ticket);
+    }
+
+    @Transactional
+    public TicketResponse respondToAlternative(long ticketId, boolean accepted) {
+        TicketAction action = accepted ? TicketAction.ACCEPT_ALTERNATIVE : TicketAction.DECLINE_ALTERNATIVE;
+        Ticket ticket = load(ticketId);
+        if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
+            return toResponse(ticket);
+        }
+        long alternativeVariantId = ticket.getAlternativeVariantId();
+        if (accepted) {
+            requireRequestable(lockVariantOfStore(alternativeVariantId, ticket.getStoreId()));
+        }
+        int updated = tickets.respondToAlternative(ticketId, alternativeVariantId, action.target(), clock.instant());
+        return updated == 0 ? toResponse(afterLostRace(ticketId, action)) : publishUpdated(ticketId);
+    }
+
+    // --- briques communes ---
+
+    private Ticket load(long ticketId) {
+        return tickets.findById(ticketId).orElseThrow(() -> ApiException.ticketNotFound(ticketId));
+    }
+
+    private ProductVariant loadVariant(long variantId) {
+        return variants.findById(variantId).orElseThrow(() -> ApiException.variantNotFound(variantId));
+    }
+
+    /** Course perdue (§3.3) : 200 si le gagnant a fait la même action, sinon 409. */
+    private Ticket afterLostRace(long ticketId, TicketAction action) {
+        Ticket current = tickets.findByIdForUpdate(ticketId).orElseThrow(() -> ApiException.ticketNotFound(ticketId));
+        if (current.getStatus() != action.target()) {
+            throw action.rejection(current.getStatus());
+        }
+        return current;
+    }
+
+    private ProductVariant lockVariantOfStore(long variantId, long storeId) {
+        return variants.findByIdForUpdate(variantId)
+                .filter(v -> v.getProduct().getStoreId() == storeId)
+                .orElseThrow(() -> ApiException.variantNotFound(variantId));
+    }
+
+    private static void requireRequestable(ProductVariant variant) {
+        if (!variant.isRequestable()) {
+            throw ApiException.outOfStock(variant.getId());
+        }
+    }
+
+    private TicketResponse publishUpdated(long ticketId) {
+        TicketResponse response = toResponse(load(ticketId));
+        events.ticketUpdated(response);
+        return response;
+    }
+
+    private TicketResponse toResponse(Ticket ticket) {
+        return toResponses(List.of(ticket)).getFirst();
+    }
+
+    private List<TicketResponse> toResponses(Collection<Ticket> source) {
+        Set<Long> variantIds = source.stream()
+                .flatMap(t -> Stream.of(t.getRequestedVariantId(), t.getAlternativeVariantId()))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<Long, TicketVariantResponse> views = variants.findWithProductByIdIn(variantIds).stream()
+                .collect(Collectors.toMap(ProductVariant::getId, TicketVariantResponse::from));
+        Function<Long, TicketVariantResponse> view = id -> id == null ? null : views.get(id);
+        return source.stream()
+                .map(t -> new TicketResponse(TicketSummary.from(t), view.apply(t.getRequestedVariantId()),
+                        view.apply(t.getAlternativeVariantId())))
+                .toList();
+    }
+}
