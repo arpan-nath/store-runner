@@ -1,9 +1,11 @@
 package com.storerunner.web;
 
+import com.storerunner.auth.AllowedRoles;
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.service.TicketService;
 import com.storerunner.web.dto.AlternativeDecisionRequest;
 import com.storerunner.web.dto.CancelTicketRequest;
-import com.storerunner.web.dto.CompleteRequest;
 import com.storerunner.web.dto.CreateTicketRequest;
 import com.storerunner.web.dto.OutOfStockResponse;
 import com.storerunner.web.dto.ProposeAlternativeRequest;
@@ -32,45 +34,63 @@ public class TicketController {
     }
 
     @GetMapping
-    TicketListResponse list(@RequestParam Long storeId, @RequestParam(defaultValue = "ACTIVE") String status) {
-        return tickets.list(storeId, status);
+    @AllowedRoles({StaffRole.ASSOCIATE, StaffRole.RUNNER})
+    TicketListResponse list(AuthenticatedStaff staff, @RequestParam Long storeId,
+            @RequestParam(defaultValue = "ACTIVE") String status) {
+        return tickets.list(staff, storeId, status);
     }
 
     @PostMapping
+    @AllowedRoles(StaffRole.ASSOCIATE)
     @ResponseStatus(HttpStatus.CREATED)
-    TicketResponse create(@Valid @RequestBody CreateTicketRequest request) {
-        return tickets.create(request);
+    TicketResponse create(AuthenticatedStaff staff, @Valid @RequestBody CreateTicketRequest request) {
+        return tickets.create(staff, request);
     }
 
     @PostMapping("/{ticketId}/found")
-    TicketResponse found(@PathVariable long ticketId, @Valid @RequestBody RunnerRequest request) {
-        return tickets.found(ticketId, request.runnerName());
+    @AllowedRoles(StaffRole.RUNNER)
+    TicketResponse found(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody(required = false) RunnerRequest request) {
+        return tickets.found(staff, ticketId, runnerName(request));
     }
 
     @PostMapping("/{ticketId}/out-of-stock")
-    OutOfStockResponse outOfStock(@PathVariable long ticketId, @Valid @RequestBody RunnerRequest request) {
-        return tickets.outOfStock(ticketId, request.runnerName());
+    @AllowedRoles(StaffRole.RUNNER)
+    OutOfStockResponse outOfStock(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody(required = false) RunnerRequest request) {
+        return tickets.outOfStock(staff, ticketId, runnerName(request));
     }
 
     @PostMapping("/{ticketId}/propose-alternative")
-    TicketResponse propose(@PathVariable long ticketId, @Valid @RequestBody ProposeAlternativeRequest request) {
-        return tickets.proposeAlternative(ticketId, request.runnerName(), request.alternativeVariantId());
+    @AllowedRoles(StaffRole.RUNNER)
+    TicketResponse propose(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody ProposeAlternativeRequest request) {
+        return tickets.proposeAlternative(staff, ticketId, request.runnerName(), request.alternativeVariantId());
     }
 
     @PostMapping("/{ticketId}/alternative-response")
-    TicketResponse respond(@PathVariable long ticketId, @Valid @RequestBody AlternativeDecisionRequest request) {
-        return tickets.respondToAlternative(ticketId, request.accepted());
+    @AllowedRoles(StaffRole.ASSOCIATE)
+    TicketResponse respond(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody AlternativeDecisionRequest request) {
+        return tickets.respondToAlternative(staff, ticketId, request.accepted());
     }
 
     /** Le corps, facultatif, est seulement validé : le ticket garde l'associé qui l'a créé. */
     @PostMapping("/{ticketId}/cancel")
-    TicketResponse cancel(
-            @PathVariable long ticketId, @Valid @RequestBody(required = false) CancelTicketRequest request) {
-        return tickets.cancel(ticketId);
+    @AllowedRoles(StaffRole.ASSOCIATE)
+    TicketResponse cancel(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody(required = false) CancelTicketRequest request) {
+        return tickets.cancel(staff, ticketId);
     }
 
     @PostMapping("/{ticketId}/complete")
-    TicketResponse complete(@PathVariable long ticketId, @Valid @RequestBody(required = false) CompleteRequest request) {
-        return tickets.complete(ticketId, request == null ? null : request.runnerName());
+    @AllowedRoles(StaffRole.RUNNER)
+    TicketResponse complete(AuthenticatedStaff staff, @PathVariable long ticketId,
+            @Valid @RequestBody(required = false) RunnerRequest request) {
+        return tickets.complete(staff, ticketId, runnerName(request));
+    }
+
+    private static String runnerName(RunnerRequest request) {
+        return request == null ? null : request.runnerName();
     }
 }

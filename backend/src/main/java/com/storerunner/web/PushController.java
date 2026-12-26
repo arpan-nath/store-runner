@@ -1,6 +1,9 @@
 package com.storerunner.web;
 
+import com.storerunner.auth.AllowedRoles;
+import com.storerunner.auth.AuthenticatedStaff;
 import com.storerunner.config.PushProperties;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.service.PushSubscriptionService;
 import com.storerunner.web.dto.PushSubscribeRequest;
 import com.storerunner.web.dto.PushSubscriptionResponse;
@@ -30,20 +33,24 @@ public class PushController {
     }
 
     @GetMapping("/vapid-public-key")
+    @AllowedRoles({StaffRole.ASSOCIATE, StaffRole.RUNNER})
     VapidPublicKeyResponse vapidPublicKey() {
         boolean enabled = properties.enabled();
         return new VapidPublicKeyResponse(enabled, enabled ? properties.vapidPublicKey() : null);
     }
 
     @PostMapping("/subscribe")
-    ResponseEntity<PushSubscriptionResponse> subscribe(@Valid @RequestBody PushSubscribeRequest request) {
-        PushSubscriptionService.Result result = subscriptions.subscribe(request);
+    @AllowedRoles({StaffRole.ASSOCIATE, StaffRole.RUNNER})
+    ResponseEntity<PushSubscriptionResponse> subscribe(
+            AuthenticatedStaff staff, @Valid @RequestBody PushSubscribeRequest request) {
+        PushSubscriptionService.Result result = subscriptions.subscribe(staff, request);
         return ResponseEntity.status(result.created() ? HttpStatus.CREATED : HttpStatus.OK).body(result.subscription());
     }
 
     @DeleteMapping("/subscribe")
+    @AllowedRoles({StaffRole.ASSOCIATE, StaffRole.RUNNER})
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    void unsubscribe(@Valid @RequestBody PushUnsubscribeRequest request) {
-        subscriptions.unsubscribe(request.endpoint());
+    void unsubscribe(AuthenticatedStaff staff, @Valid @RequestBody PushUnsubscribeRequest request) {
+        subscriptions.unsubscribe(staff, request.endpoint());
     }
 }

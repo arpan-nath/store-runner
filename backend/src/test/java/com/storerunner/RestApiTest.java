@@ -292,8 +292,6 @@ class RestApiTest extends IntegrationTest {
                 "{}", "", "[]",
                 "{\"requestedVariantId\":1,\"associateName\":\"A\",\"zoneLabel\":\"B\"}",
                 "{\"storeId\":1,\"associateName\":\"A\",\"zoneLabel\":\"B\"}",
-                valid.formatted(storeId, requested, "\"  \"", "\"B\""),
-                valid.formatted(storeId, requested, "null", "\"B\""),
                 valid.formatted(storeId, requested, "\"A\"", "\"\""),
                 valid.formatted(storeId, requested, "123", "\"B\""),
                 valid.formatted(storeId, requested, "\"" + "x".repeat(81) + "\"", "\"B\""))) {
@@ -316,16 +314,13 @@ class RestApiTest extends IntegrationTest {
     void actionValidation() throws Exception {
         String ticket = "/tickets/" + ticketIn(TicketStatus.PENDING);
         for (String action : List.of("/found", "/out-of-stock")) {
-            expectError(send(ticket + action, "{}"), 400, "VALIDATION_ERROR");
-            expectError(send(ticket + action, runner("")), 400, "VALIDATION_ERROR");
             expectError(send(ticket + action, runner("x".repeat(81))), 400, "VALIDATION_ERROR");
-            expectError(mvc.perform(post("/api/v1" + ticket + action)), 400, "VALIDATION_ERROR");
+            expectError(send(ticket + action, "{\"runnerName\":123}"), 400, "VALIDATION_ERROR");
         }
         expectError(send(ticket + "/propose-alternative", runner("Alex")), 400, "VALIDATION_ERROR");
-        expectError(send(ticket + "/propose-alternative", "{\"alternativeVariantId\":1}"), 400, "VALIDATION_ERROR");
+        expectError(send(ticket + "/propose-alternative", "{}"), 400, "VALIDATION_ERROR");
         expectError(send(ticket + "/alternative-response", "{}"), 400, "VALIDATION_ERROR");
         expectError(send(ticket + "/alternative-response", "{\"accepted\":\"true\"}"), 400, "VALIDATION_ERROR");
-        expectError(send(ticket + "/complete", runner(" ")), 400, "VALIDATION_ERROR");
         expectError(send(ticket + "/complete", runner("x".repeat(81))), 400, "VALIDATION_ERROR");
         expectError(send("/tickets/abc/found", runner("Alex")), 400, "VALIDATION_ERROR");
     }

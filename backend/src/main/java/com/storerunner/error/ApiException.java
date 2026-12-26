@@ -18,6 +18,14 @@ public class ApiException extends RuntimeException {
         return new ApiException(ErrorCode.VALIDATION_ERROR, message);
     }
 
+    public static ApiException unauthorized() {
+        return new ApiException(ErrorCode.UNAUTHORIZED, "Authentification requise : jeton absent, invalide ou expiré.");
+    }
+
+    public static ApiException forbidden(String message) {
+        return new ApiException(ErrorCode.FORBIDDEN, message);
+    }
+
     public static ApiException storeNotFound(long id) {
         return new ApiException(ErrorCode.STORE_NOT_FOUND, "Magasin " + id + " introuvable.");
     }
@@ -36,6 +44,10 @@ public class ApiException extends RuntimeException {
 
     public static ApiException ticketNotFound(long id) {
         return new ApiException(ErrorCode.TICKET_NOT_FOUND, "Ticket " + id + " introuvable.");
+    }
+
+    public static ApiException staffNotFound(long id) {
+        return new ApiException(ErrorCode.STAFF_NOT_FOUND, "Membre " + id + " introuvable.");
     }
 
     public static ApiException ticketConflict(String message) {

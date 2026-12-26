@@ -6,17 +6,24 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.storerunner.domain.StaffRole;
 import com.storerunner.support.IntegrationTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 /** Lookup exact code-barres / SKU (§4.12). */
 class ProductLookupTest extends IntegrationTest {
 
     private ResultActions lookup(long store, String code) throws Exception {
-        return mvc.perform(get("/api/v1/products/lookup").param("storeId", "" + store).param("code", code));
+        return lookup(store, code, request -> request);
+    }
+
+    private ResultActions lookup(long store, String code, RequestPostProcessor auth) throws Exception {
+        return mvc.perform(
+                get("/api/v1/products/lookup").param("storeId", "" + store).param("code", code).with(auth));
     }
 
     private void expectError(ResultActions result, int httpStatus, String code) throws Exception {
@@ -108,16 +115,17 @@ class ProductLookupTest extends IntegrationTest {
         long otherStore = newStore();
         long otherProduct = newProduct(otherStore, "Air Max 90", "Nike", "chaussures");
         long otherVariant = newVariant(otherProduct, "8", "Noir", 1, true);
+        RequestPostProcessor other = as(token(otherStore, StaffRole.MANAGER));
         productSku(productId, "AM90");
         variantSku(requested, "AM90-8");
 
-        expectError(lookup(otherStore, "AM90"), 404, "PRODUCT_NOT_FOUND");
-        expectError(lookup(otherStore, "AM90-8"), 404, "PRODUCT_NOT_FOUND");
+        expectError(lookup(otherStore, "AM90", other), 404, "PRODUCT_NOT_FOUND");
+        expectError(lookup(otherStore, "AM90-8", other), 404, "PRODUCT_NOT_FOUND");
 
         productSku(otherProduct, "AM90");
         variantSku(otherVariant, "AM90-8");
-        lookup(otherStore, "AM90-8").andExpect(jsonPath("$.matchedVariantId").value(otherVariant));
-        lookup(otherStore, "AM90").andExpect(jsonPath("$.product.id").value(otherProduct));
+        lookup(otherStore, "AM90-8", other).andExpect(jsonPath("$.matchedVariantId").value(otherVariant));
+        lookup(otherStore, "AM90", other).andExpect(jsonPath("$.product.id").value(otherProduct));
         lookup(storeId, "AM90-8").andExpect(jsonPath("$.matchedVariantId").value(requested));
     }
 

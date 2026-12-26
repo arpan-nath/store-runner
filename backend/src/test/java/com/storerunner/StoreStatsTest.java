@@ -6,6 +6,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.domain.TicketStatus;
 import com.storerunner.support.IntegrationTest;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.context.bean.override.convention.TestBean;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 /**
  * Statistiques KDS du jour (§4.17). Horloge figée peu après minuit UTC : à cet instant, la date locale
@@ -34,7 +36,11 @@ class StoreStatsTest extends IntegrationTest {
     }
 
     private JsonNode stats(long store) throws Exception {
-        var response = mvc.perform(get("/api/v1/stores/" + store + "/stats/today"))
+        return stats(store, request -> request);
+    }
+
+    private JsonNode stats(long store, RequestPostProcessor auth) throws Exception {
+        var response = mvc.perform(get("/api/v1/stores/" + store + "/stats/today").with(auth))
                 .andExpect(status().isOk()).andReturn().getResponse();
         return mapper.readTree(response.getContentAsString(StandardCharsets.UTF_8));
     }
@@ -172,7 +178,8 @@ class StoreStatsTest extends IntegrationTest {
         assertThat(mine.get("outOfStockCount").asInt()).isZero();
         assertThat(mine.get("avgResponseSeconds").isNull()).isTrue();
         assertThat(mine.get("topOutOfStockVariants")).isEmpty();
-        assertThat(stats(otherStore).get("totalTickets").asInt()).isEqualTo(1);
+        assertThat(stats(otherStore, as(token(otherStore, StaffRole.MANAGER))).get("totalTickets").asInt())
+                .isEqualTo(1);
     }
 
     /** Journée UTC semi-ouverte : [00:00:00.000, lendemain 00:00:00.000[. */

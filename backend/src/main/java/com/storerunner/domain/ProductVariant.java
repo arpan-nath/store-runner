@@ -36,12 +36,26 @@ public class ProductVariant {
 
     protected ProductVariant() {}
 
+    public ProductVariant(Product product, String variantSku, String size, String color, String locationCode,
+            int stockQuantity, boolean available, Instant now) {
+        this.product = product;
+        describe(variantSku, size, color, locationCode);
+        changeStock(stockQuantity, available, now);
+    }
+
+    public final void describe(String newVariantSku, String newSize, String newColor, String newLocationCode) {
+        this.variantSku = newVariantSku;
+        this.size = newSize;
+        this.color = newColor;
+        this.locationCode = newLocationCode;
+    }
+
     /** Garde-fou stock (§2.1). */
     public boolean isRequestable() {
         return stockQuantity > 0 && available;
     }
 
-    public void changeStock(int newStockQuantity, boolean newAvailable, Instant now) {
+    public final void changeStock(int newStockQuantity, boolean newAvailable, Instant now) {
         this.stockQuantity = newStockQuantity;
         this.available = newAvailable;
         this.updatedAt = now;

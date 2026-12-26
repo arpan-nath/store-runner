@@ -32,7 +32,7 @@ public interface TicketRepository extends JpaRepository<Ticket, Long> {
     @Query("select coalesce(max(t.ticketNumber), 0) from Ticket t where t.storeId = :storeId")
     int findMaxTicketNumber(long storeId);
 
-    /** {@code runnerName} null : la valeur présente est conservée. */
+    /** {@code runnerName} null (annulation) : la valeur présente est conservée. */
     @Modifying(flushAutomatically = true, clearAutomatically = true)
     @Query("""
             update Ticket t

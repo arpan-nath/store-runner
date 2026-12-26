@@ -44,6 +44,10 @@ app:
   cors:
     # Liste séparée par des virgules ; partagée par REST et /ws.
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000}
+  jwt:
+    # HS256, 32 octets minimum. Vide : secret de développement public, signalé au démarrage.
+    secret: ${JWT_SECRET:}
+    expiration-hours: ${JWT_EXPIRATION_HOURS:12}
   push:
     # Web Push désactivé tant que les deux clés ne sont pas renseignées (base64url, P-256).
     vapid-public-key: ${VAPID_PUBLIC_KEY:}

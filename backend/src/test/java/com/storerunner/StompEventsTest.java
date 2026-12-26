@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.support.IntegrationTest;
 import java.lang.reflect.Type;
 import java.util.List;
@@ -125,7 +126,9 @@ class StompEventsTest extends IntegrationTest {
         WebSocketHttpHeaders handshake = new WebSocketHttpHeaders();
         handshake.setOrigin(origin);
         String url = (sockJs ? "http" : "ws") + "://localhost:" + port + "/ws";
-        return client.connectAsync(url, handshake, handler).get(10, TimeUnit.SECONDS);
+        StompHeaders connect = new StompHeaders();
+        connect.set("Authorization", "Bearer " + token(storeId, StaffRole.RUNNER));
+        return client.connectAsync(url, handshake, connect, handler).get(10, TimeUnit.SECONDS);
     }
 
     @ParameterizedTest(name = "sockJs={0}")

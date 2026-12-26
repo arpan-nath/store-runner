@@ -1,5 +1,7 @@
 package com.storerunner.service;
 
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.auth.StoreAccess;
 import com.storerunner.domain.ProductVariant;
 import com.storerunner.domain.Ticket;
 import com.storerunner.domain.TicketAction;
@@ -47,6 +49,7 @@ public class TicketService {
     private static final String ACTIVE = "ACTIVE";
     private static final int MAX_NUMBER_ATTEMPTS = 5;
 
+    private final StoreAccess access;
     private final StoreRepository stores;
     private final ProductVariantRepository variants;
     private final TicketRepository tickets;
@@ -56,9 +59,10 @@ public class TicketService {
     private final Clock clock;
     private final TransactionTemplate transaction;
 
-    public TicketService(StoreRepository stores, ProductVariantRepository variants, TicketRepository tickets,
-            TicketNumberAllocator numbers, StoreEventPublisher events, PushNotifier push, Clock clock,
-            PlatformTransactionManager transactionManager) {
+    public TicketService(StoreAccess access, StoreRepository stores, ProductVariantRepository variants,
+            TicketRepository tickets, TicketNumberAllocator numbers, StoreEventPublisher events, PushNotifier push,
+            Clock clock, PlatformTransactionManager transactionManager) {
+        this.access = access;
         this.stores = stores;
         this.variants = variants;
         this.tickets = tickets;
@@ -72,11 +76,9 @@ public class TicketService {
     // --- lecture ---
 
     @Transactional(readOnly = true)
-    public TicketListResponse list(long storeId, String status) {
+    public TicketListResponse list(AuthenticatedStaff staff, long storeId, String status) {
         Set<TicketStatus> statuses = parseStatus(status);
-        if (!stores.existsById(storeId)) {
-            throw ApiException.storeNotFound(storeId);
-        }
+        access.requireStore(staff, storeId);
         return new TicketListResponse(storeId, status,
                 toResponses(tickets.findByStoreIdAndStatusInOrderByCreatedAtAscIdAsc(storeId, statuses)));
     }
@@ -95,10 +97,11 @@ public class TicketService {
     // --- création ---
 
     /** Chaque tentative a sa propre transaction : une violation d'unicité condamne la transaction en cours. */
-    public TicketResponse create(CreateTicketRequest request) {
+    public TicketResponse create(AuthenticatedStaff staff, CreateTicketRequest request) {
+        access.requireStore(staff, request.storeId());
         for (int attempt = 1; ; attempt++) {
             try {
-                return transaction.execute(status -> createOnce(request));
+                return transaction.execute(status -> createOnce(staff, request));
             } catch (DataIntegrityViolationException e) {
                 if (attempt == MAX_NUMBER_ATTEMPTS || !isTicketNumberCollision(e)) {
                     throw e;
@@ -107,14 +110,14 @@ public class TicketService {
         }
     }
 
-    private TicketResponse createOnce(CreateTicketRequest request) {
+    private TicketResponse createOnce(AuthenticatedStaff staff, CreateTicketRequest request) {
         long storeId = request.storeId();
         stores.findByIdForUpdate(storeId).orElseThrow(() -> ApiException.storeNotFound(storeId));
         ProductVariant variant = lockVariantOfStore(request.requestedVariantId(), storeId);
         requireRequestable(variant);
 
         Ticket ticket = tickets.saveAndFlush(new Ticket(storeId, numbers.next(storeId), variant.getId(),
-                request.associateName(), request.zoneLabel(), clock.instant()));
+                staff.nameUnless(request.associateName()), request.zoneLabel(), clock.instant()));
         TicketResponse response = toResponse(ticket);
         events.ticketCreated(response);
         push.ticketCreated(response);
@@ -129,23 +132,24 @@ public class TicketService {
     // --- actions ---
 
     @Transactional
-    public TicketResponse found(long ticketId, String runnerName) {
-        return simpleTransition(ticketId, TicketAction.FOUND, runnerName);
+    public TicketResponse found(AuthenticatedStaff staff, long ticketId, String runnerName) {
+        return simpleTransition(staff, ticketId, TicketAction.FOUND, staff.nameUnless(runnerName));
     }
 
     /** Annulation 1 tap par l'associé, uniquement tant qu'aucun runner n'a répondu. */
     @Transactional
-    public TicketResponse cancel(long ticketId) {
-        return simpleTransition(ticketId, TicketAction.CANCEL, null);
+    public TicketResponse cancel(AuthenticatedStaff staff, long ticketId) {
+        return simpleTransition(staff, ticketId, TicketAction.CANCEL, null);
     }
 
     @Transactional
-    public TicketResponse complete(long ticketId, String runnerName) {
-        return simpleTransition(ticketId, TicketAction.COMPLETE, runnerName);
+    public TicketResponse complete(AuthenticatedStaff staff, long ticketId, String runnerName) {
+        return simpleTransition(staff, ticketId, TicketAction.COMPLETE, staff.nameUnless(runnerName));
     }
 
-    private TicketResponse simpleTransition(long ticketId, TicketAction action, String runnerName) {
-        Ticket ticket = load(ticketId);
+    private TicketResponse simpleTransition(
+            AuthenticatedStaff staff, long ticketId, TicketAction action, String runnerName) {
+        Ticket ticket = loadOwned(staff, ticketId);
         if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
             return toResponse(ticket);
         }
@@ -169,9 +173,9 @@ public class TicketService {
     }
 
     @Transactional
-    public OutOfStockResponse outOfStock(long ticketId, String runnerName) {
+    public OutOfStockResponse outOfStock(AuthenticatedStaff staff, long ticketId, String runnerName) {
         TicketAction action = TicketAction.OUT_OF_STOCK;
-        Ticket ticket = load(ticketId);
+        Ticket ticket = loadOwned(staff, ticketId);
         if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
             return replayedOutOfStock(ticket);
         }
@@ -180,7 +184,9 @@ public class TicketService {
         lockVariantOfStore(variantId, ticket.getStoreId());
 
         Instant now = clock.instant();
-        if (tickets.transition(ticketId, ticket.getStatus(), action.target(), runnerName, now, now) == 0) {
+        int transitioned = tickets.transition(
+                ticketId, ticket.getStatus(), action.target(), staff.nameUnless(runnerName), now, now);
+        if (transitioned == 0) {
             return replayedOutOfStock(afterLostRace(ticketId, action));
         }
         variants.markOutOfStock(variantId, now);
@@ -212,9 +218,10 @@ public class TicketService {
     }
 
     @Transactional
-    public TicketResponse proposeAlternative(long ticketId, String runnerName, long alternativeVariantId) {
+    public TicketResponse proposeAlternative(
+            AuthenticatedStaff staff, long ticketId, String runnerName, long alternativeVariantId) {
         TicketAction action = TicketAction.PROPOSE_ALTERNATIVE;
-        Ticket ticket = load(ticketId);
+        Ticket ticket = loadOwned(staff, ticketId);
         if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
             return replayedProposal(ticket, alternativeVariantId);
         }
@@ -228,7 +235,7 @@ public class TicketService {
         requireRequestable(alternative);
 
         int updated = tickets.proposeAlternative(
-                ticketId, ticket.getStatus(), alternativeVariantId, runnerName, clock.instant());
+                ticketId, ticket.getStatus(), alternativeVariantId, staff.nameUnless(runnerName), clock.instant());
         if (updated == 0) {
             return replayedProposal(afterLostRace(ticketId, action), alternativeVariantId);
         }
@@ -246,9 +253,9 @@ public class TicketService {
     }
 
     @Transactional
-    public TicketResponse respondToAlternative(long ticketId, boolean accepted) {
+    public TicketResponse respondToAlternative(AuthenticatedStaff staff, long ticketId, boolean accepted) {
         TicketAction action = accepted ? TicketAction.ACCEPT_ALTERNATIVE : TicketAction.DECLINE_ALTERNATIVE;
-        Ticket ticket = load(ticketId);
+        Ticket ticket = loadOwned(staff, ticketId);
         if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
             return toResponse(ticket);
         }
@@ -264,6 +271,12 @@ public class TicketService {
 
     private Ticket load(long ticketId) {
         return tickets.findById(ticketId).orElseThrow(() -> ApiException.ticketNotFound(ticketId));
+    }
+
+    private Ticket loadOwned(AuthenticatedStaff staff, long ticketId) {
+        Ticket ticket = load(ticketId);
+        access.requireOwned(staff, ticket.getStoreId());
+        return ticket;
     }
 
     private ProductVariant loadVariant(long variantId) {

@@ -1,5 +1,7 @@
 package com.storerunner.service;
 
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.auth.StoreAccess;
 import com.storerunner.domain.Product;
 import com.storerunner.domain.ProductVariant;
 import com.storerunner.domain.SizeComparator;
@@ -7,7 +9,6 @@ import com.storerunner.error.ApiException;
 import com.storerunner.realtime.StoreEventPublisher;
 import com.storerunner.repository.ProductRepository;
 import com.storerunner.repository.ProductVariantRepository;
-import com.storerunner.repository.StoreRepository;
 import com.storerunner.web.dto.AlternativesResponse;
 import com.storerunner.web.dto.ProductListResponse;
 import com.storerunner.web.dto.ProductLookupResponse;
@@ -27,15 +28,15 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CatalogService {
 
-    private final StoreRepository stores;
+    private final StoreAccess access;
     private final ProductRepository products;
     private final ProductVariantRepository variants;
     private final StoreEventPublisher events;
     private final Clock clock;
 
-    public CatalogService(StoreRepository stores, ProductRepository products, ProductVariantRepository variants,
+    public CatalogService(StoreAccess access, ProductRepository products, ProductVariantRepository variants,
             StoreEventPublisher events, Clock clock) {
-        this.stores = stores;
+        this.access = access;
         this.products = products;
         this.variants = variants;
         this.events = events;
@@ -43,10 +44,9 @@ public class CatalogService {
     }
 
     @Transactional(readOnly = true)
-    public ProductListResponse search(long storeId, String q, String category, boolean inStockOnly) {
-        if (!stores.existsById(storeId)) {
-            throw ApiException.storeNotFound(storeId);
-        }
+    public ProductListResponse search(
+            AuthenticatedStaff staff, long storeId, String q, String category, boolean inStockOnly) {
+        access.requireStore(staff, storeId);
         String categoryFilter = category == null || category.isBlank() ? null : category;
         List<Product> found = products.search(storeId, likePattern(q), categoryFilter);
         List<Long> productIds = found.stream().map(Product::getId).toList();
@@ -71,14 +71,12 @@ public class CatalogService {
 
     /** Code scanné ou saisi : la variante exacte d'abord, sinon le produit. */
     @Transactional(readOnly = true)
-    public ProductLookupResponse lookup(long storeId, String code) {
+    public ProductLookupResponse lookup(AuthenticatedStaff staff, long storeId, String code) {
         String wanted = code.strip();
         if (wanted.isEmpty()) {
             throw ApiException.validation("Paramètre requis : code.");
         }
-        if (!stores.existsById(storeId)) {
-            throw ApiException.storeNotFound(storeId);
-        }
+        access.requireStore(staff, storeId);
         Optional<ProductVariant> variant =
                 variants.findFirstByProduct_StoreIdAndVariantSkuIgnoreCaseOrderByIdAsc(storeId, wanted);
         Product product = variant.map(ProductVariant::getProduct)
@@ -93,10 +91,9 @@ public class CatalogService {
     }
 
     @Transactional(readOnly = true)
-    public AlternativesResponse alternatives(long productId, long excludeVariantId) {
-        if (!products.existsById(productId)) {
-            throw ApiException.productNotFound(productId);
-        }
+    public AlternativesResponse alternatives(AuthenticatedStaff staff, long productId, long excludeVariantId) {
+        Product product = products.findById(productId).orElseThrow(() -> ApiException.productNotFound(productId));
+        access.requireOwned(staff, product.getStoreId());
         List<ProductVariant> all = variants.findByProductIdIn(List.of(productId));
         if (all.stream().noneMatch(v -> v.getId() == excludeVariantId)) {
             throw ApiException.variantNotFound(excludeVariantId);
@@ -109,10 +106,13 @@ public class CatalogService {
     }
 
     @Transactional
-    public VariantResponse updateStock(long variantId, StockUpdateRequest request) {
+    public VariantResponse updateStock(AuthenticatedStaff staff, long variantId, StockUpdateRequest request) {
         if (request.stockQuantity() == null && request.isAvailable() == null) {
             throw ApiException.validation("Au moins un champ requis : stockQuantity ou isAvailable.");
         }
+        // Projection : la variante ne doit pas être chargée avant son verrouillage.
+        access.requireOwned(staff,
+                variants.findStoreId(variantId).orElseThrow(() -> ApiException.variantNotFound(variantId)));
         ProductVariant variant =
                 variants.findByIdForUpdate(variantId).orElseThrow(() -> ApiException.variantNotFound(variantId));
         int stock = request.stockQuantity() != null ? request.stockQuantity() : variant.getStockQuantity();

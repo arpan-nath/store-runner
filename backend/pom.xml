@@ -75,7 +75,13 @@
         </exclusion>
       </exclusions>
     </dependency>
-    <!-- Version plus récente que celle de web-push, dont l'API expose JoseException. -->
+    <!-- BCrypt des PIN, sans la chaîne de filtres de Spring Security. -->
+    <dependency>
+      <groupId>org.springframework.security</groupId>
+      <artifactId>spring-security-crypto</artifactId>
+    </dependency>
+
+    <!-- JWT HS256. Version plus récente que celle de web-push, dont l'API expose JoseException. -->
     <dependency>
       <groupId>org.bitbucket.b_c</groupId>
       <artifactId>jose4j</artifactId>

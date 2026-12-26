@@ -19,6 +19,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.storerunner.domain.PushSubscription;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.push.PushNotificationPayload;
 import com.storerunner.push.PushSendResult;
 import com.storerunner.push.PushSender;
@@ -45,6 +46,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 /** Abonnements Web Push et déclenchement post-commit (§4.14 à §4.16, §7). L'envoi réel : WebPushSenderTest. */
 class WebPushTest extends IntegrationTest {
@@ -90,7 +92,12 @@ class WebPushTest extends IntegrationTest {
     }
 
     private ResultActions subscribe(String json) throws Exception {
-        return mvc.perform(post("/api/v1/push/subscribe").contentType(MediaType.APPLICATION_JSON).content(json));
+        return subscribe(json, request -> request);
+    }
+
+    private ResultActions subscribe(String json, RequestPostProcessor auth) throws Exception {
+        return mvc.perform(
+                post("/api/v1/push/subscribe").contentType(MediaType.APPLICATION_JSON).content(json).with(auth));
     }
 
     private ResultActions unsubscribe(String json) throws Exception {
@@ -163,7 +170,8 @@ class WebPushTest extends IntegrationTest {
         long otherStore = newStore();
         subscribe("""
                 {"storeId":%d,"role":"ASSOCIATE","subscriberName":"  ","endpoint":"%s",
-                 "keys":{"p256dh":"cle2","auth":"secret2"}}""".formatted(otherStore, endpoint("a")))
+                 "keys":{"p256dh":"cle2","auth":"secret2"}}""".formatted(otherStore, endpoint("a")),
+                as(token(otherStore, StaffRole.MANAGER)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(id))
                 .andExpect(jsonPath("$.storeId").value(otherStore))
@@ -314,7 +322,8 @@ class WebPushTest extends IntegrationTest {
         subscribe(subscription(storeId, "RUNNER", "\"Alex\"", endpoint("r2"))).andExpect(status().isCreated());
         associateDevice("associe", null);
         long otherStore = newStore();
-        subscribe(subscription(otherStore, "RUNNER", "null", endpoint("autre-magasin")));
+        subscribe(subscription(otherStore, "RUNNER", "null", endpoint("autre-magasin")),
+                as(token(otherStore, StaffRole.MANAGER))).andExpect(status().isCreated());
 
         JsonNode ticket = createTicket(storeId, requested).body();
 

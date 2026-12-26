@@ -1,11 +1,11 @@
 package com.storerunner.service;
 
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.auth.StoreAccess;
 import com.storerunner.domain.ProductVariant;
 import com.storerunner.domain.Ticket;
 import com.storerunner.domain.TicketStatus;
-import com.storerunner.error.ApiException;
 import com.storerunner.repository.ProductVariantRepository;
-import com.storerunner.repository.StoreRepository;
 import com.storerunner.repository.TicketRepository;
 import com.storerunner.web.dto.StoreStatsResponse;
 import com.storerunner.web.dto.StoreStatsResponse.OutOfStockVariant;
@@ -33,24 +33,22 @@ public class StoreStatsService {
 
     private static final int TOP_VARIANTS = 5;
 
-    private final StoreRepository stores;
+    private final StoreAccess access;
     private final TicketRepository tickets;
     private final ProductVariantRepository variants;
     private final Clock clock;
 
     public StoreStatsService(
-            StoreRepository stores, TicketRepository tickets, ProductVariantRepository variants, Clock clock) {
-        this.stores = stores;
+            StoreAccess access, TicketRepository tickets, ProductVariantRepository variants, Clock clock) {
+        this.access = access;
         this.tickets = tickets;
         this.variants = variants;
         this.clock = clock;
     }
 
     @Transactional(readOnly = true)
-    public StoreStatsResponse today(long storeId) {
-        if (!stores.existsById(storeId)) {
-            throw ApiException.storeNotFound(storeId);
-        }
+    public StoreStatsResponse today(AuthenticatedStaff staff, long storeId) {
+        access.requireStore(staff, storeId);
         LocalDate today = LocalDate.ofInstant(clock.instant(), ZoneOffset.UTC);
         List<Ticket> created = tickets.findCreatedBetween(storeId, startOf(today), startOf(today.plusDays(1)));
         Map<TicketStatus, Long> byStatus =

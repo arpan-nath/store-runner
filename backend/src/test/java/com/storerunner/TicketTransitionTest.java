@@ -131,10 +131,10 @@ class TicketTransitionTest extends IntegrationTest {
     }
 
     @Test
-    void completeKeepsRunnerNameWhenOmittedAndReplacesItWhenGiven() throws Exception {
-        long kept = ticketIn(PENDING);
-        action(kept, "found", runner("Alex"));
-        assertThat(action(kept, "complete", null).body().get("runnerName").asText()).isEqualTo("Alex");
+    void completeUsesTheAuthenticatedNameWhenOmittedAndTheGivenNameOtherwise() throws Exception {
+        long omitted = ticketIn(PENDING);
+        action(omitted, "found", runner("Alex"));
+        assertThat(action(omitted, "complete", null).body().get("runnerName").asText()).isEqualTo(MANAGER_NAME);
 
         long replaced = ticketIn(PENDING);
         action(replaced, "found", runner("Alex"));

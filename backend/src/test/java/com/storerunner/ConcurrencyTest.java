@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import com.storerunner.domain.StaffRole;
 import com.storerunner.support.IntegrationTest;
 import java.util.ArrayList;
 import java.util.List;
@@ -165,7 +166,8 @@ class ConcurrencyTest extends IntegrationTest {
         long otherVariant = newVariant(newProduct(otherStore, "Samba", "Adidas", "chaussures"), "8", "Noir", 1, true);
         createTicket(storeId, requested);
         assertThat(createTicket(storeId, requested).body().get("ticketNumber").asInt()).isEqualTo(2);
-        assertThat(createTicket(otherStore, otherVariant).body().get("ticketNumber").asInt()).isEqualTo(1);
+        assertThat(createTicket(otherStore, otherVariant, as(token(otherStore, StaffRole.MANAGER)))
+                .body().get("ticketNumber").asInt()).isEqualTo(1);
     }
 
     @Test
