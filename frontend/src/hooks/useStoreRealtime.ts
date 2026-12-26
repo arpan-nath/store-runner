@@ -1,0 +1,217 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getProducts, getTickets } from "@/lib/api";
+import { WS_URL } from "@/lib/config";
+import {
+  applyInventoryToTickets,
+  applyInventoryUpdate,
+  isTicketTerminal,
+  replaceTickets,
+  upsertTicket,
+  type LiveTicket,
+} from "@/lib/domain";
+import { connectRealtime, type ConnectionStatus } from "@/lib/ws";
+import type { Product, Ticket, Variant } from "@/types/api";
+
+export type TicketEventKind = "created" | "updated";
+export type TicketListener = (kind: TicketEventKind, ticket: Ticket) => void;
+
+export interface StoreRealtime {
+  tickets: LiveTicket[];
+  products: Product[];
+  connection: ConnectionStatus;
+  /** Vrai jusqu'à la fin du premier chargement REST. */
+  loading: boolean;
+  syncing: boolean;
+  syncFailed: boolean;
+  resync: () => Promise<void>;
+  /** Applique une réponse REST sans attendre l'événement WebSocket. */
+  applyTicket: (ticket: Ticket) => void;
+  applyVariant: (variant: Variant) => void;
+  /** Événements temps réel (hors réponses REST locales). Retourne le désabonnement. */
+  onTicketEvent: (listener: TicketListener) => () => void;
+}
+
+export function useStoreRealtime(storeId: number): StoreRealtime {
+  const [tickets, setTickets] = useState<LiveTicket[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [connection, setConnection] = useState<ConnectionStatus>("connecting");
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
+
+  const listeners = useRef(new Set<TicketListener>());
+  /** Un statut terminal est définitif : un message tardif ne doit pas rouvrir le ticket. */
+  const closedIds = useRef(new Set<number>());
+  /** Tickets déjà signalés comme nouveaux (ou présents au premier chargement). */
+  const announcedIds = useRef<Set<number> | null>(null);
+  const syncId = useRef(0);
+  /** Changements reçus pendant un GET : rejoués sur l'instantané, qui peut les précéder. */
+  const journal = useRef<{ tickets: Ticket[]; variants: Variant[] } | null>(null);
+  const latestTickets = useRef<LiveTicket[]>([]);
+
+  useEffect(() => {
+    latestTickets.current = tickets;
+  }, [tickets]);
+
+  const applyTicket = useCallback((ticket: Ticket) => {
+    if (isTicketTerminal(ticket.status)) closedIds.current.add(ticket.id);
+    else if (closedIds.current.has(ticket.id)) return;
+    journal.current?.tickets.push(ticket);
+    setTickets((prev) => upsertTicket(prev, ticket));
+  }, []);
+
+  const applyVariant = useCallback((variant: Variant) => {
+    journal.current?.variants.push(variant);
+    setProducts((prev) => applyInventoryUpdate(prev, variant));
+    setTickets((prev) => applyInventoryToTickets(prev, variant));
+  }, []);
+
+  const emit = useCallback((kind: TicketEventKind, ticket: Ticket) => {
+    listeners.current.forEach((listener) => listener(kind, ticket));
+  }, []);
+
+  /**
+   * Une demande passée en rupture pendant une coupure disparaît de la file ACTIVE
+   * sans événement : on relit les ruptures pour prévenir l'associé qui attend.
+   */
+  const reportMissedOutOfStock = useCallback(
+    async (vanished: ReadonlySet<number>) => {
+      try {
+        const { items } = await getTickets(storeId, "OUT_OF_STOCK");
+        for (const ticket of items) {
+          if (!vanished.has(ticket.id) || closedIds.current.has(ticket.id)) continue;
+          closedIds.current.add(ticket.id);
+          emit("updated", ticket);
+        }
+      } catch {
+        // Information complémentaire : la file principale est déjà à jour.
+      }
+    },
+    [emit, storeId],
+  );
+
+  const resync = useCallback(async () => {
+    const id = ++syncId.current;
+    const pending: { tickets: Ticket[]; variants: Variant[] } = { tickets: [], variants: [] };
+    journal.current = pending;
+    setSyncing(true);
+    const [ticketsResult, productsResult] = await Promise.allSettled([
+      getTickets(storeId, "ACTIVE"),
+      getProducts(storeId),
+    ]);
+    if (id !== syncId.current) return;
+
+    journal.current = null;
+    if (ticketsResult.status === "fulfilled") {
+      const snapshot = ticketsResult.value.items.filter((t) => !closedIds.current.has(t.id));
+      const present = new Set([...snapshot, ...pending.tickets].map((t) => t.id));
+      const vanished = new Set(
+        latestTickets.current
+          .map((t) => t.id)
+          .filter((ticketId) => !present.has(ticketId) && !closedIds.current.has(ticketId)),
+      );
+      if (vanished.size > 0) void reportMissedOutOfStock(vanished);
+
+      setTickets((prev) => {
+        const merged = pending.tickets.reduce<LiveTicket[]>(
+          (list, ticket) => upsertTicket(list, ticket),
+          replaceTickets(prev, snapshot),
+        );
+        return pending.variants.reduce(applyInventoryToTickets, merged);
+      });
+
+      // Demandes arrivées pendant une coupure : elles méritent la même alerte.
+      const announced = announcedIds.current;
+      if (announced === null) {
+        announcedIds.current = new Set(snapshot.map((t) => t.id));
+      } else {
+        for (const ticket of snapshot) {
+          if (announced.has(ticket.id)) continue;
+          announced.add(ticket.id);
+          if (ticket.status === "PENDING") emit("created", ticket);
+        }
+      }
+    }
+    if (productsResult.status === "fulfilled") {
+      const { items } = productsResult.value;
+      setProducts(pending.variants.reduce(applyInventoryUpdate, items));
+    }
+    setSyncFailed(
+      ticketsResult.status === "rejected" || productsResult.status === "rejected",
+    );
+    setSyncing(false);
+    setLoading(false);
+  }, [emit, reportMissedOutOfStock, storeId]);
+
+  useEffect(() => {
+    void resync();
+    const connection = connectRealtime({
+      url: WS_URL,
+      storeId,
+      onStatus: setConnection,
+      // Recharge aussi à la première connexion : couvre l'intervalle entre le
+      // GET initial et l'abonnement.
+      onConnected: () => void resync(),
+      onTicket: (type, ticket) => {
+        applyTicket(ticket);
+        if (type === "TICKET_UPDATED") {
+          emit("updated", ticket);
+          return;
+        }
+        const announced = announcedIds.current;
+        if (announced?.has(ticket.id)) return;
+        announced?.add(ticket.id);
+        emit("created", ticket);
+      },
+      onInventory: applyVariant,
+    });
+
+    // Au réveil d'un téléphone, le socket peut sembler ouvert avec des données périmées.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void resync();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      syncId.current += 1;
+      connection.close();
+    };
+  }, [applyTicket, applyVariant, emit, resync, storeId]);
+
+  const onTicketEvent = useCallback((listener: TicketListener) => {
+    const set = listeners.current;
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+    };
+  }, []);
+
+  return useMemo(
+    () => ({
+      tickets,
+      products,
+      connection,
+      loading,
+      syncing,
+      syncFailed,
+      resync,
+      applyTicket,
+      applyVariant,
+      onTicketEvent,
+    }),
+    [
+      tickets,
+      products,
+      connection,
+      loading,
+      syncing,
+      syncFailed,
+      resync,
+      applyTicket,
+      applyVariant,
+      onTicketEvent,
+    ],
+  );
+}

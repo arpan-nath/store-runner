@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button,
+  a {
+    touch-action: manipulation;
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--color-blue-500);
+    outline-offset: 2px;
+  }
+}
+
+/* Nouvelle demande KDS : trois impulsions, puis un contour fixe tant que l'alerte dure. */
+.kds-flash {
+  outline: 6px solid var(--color-blue-400);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .kds-flash {
+    animation: kds-flash 0.6s ease-in-out 3;
+  }
+}
+
+@keyframes kds-flash {
+  50% {
+    outline-color: white;
+    outline-width: 10px;
+  }
+}
