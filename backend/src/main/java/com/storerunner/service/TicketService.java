@@ -7,6 +7,7 @@ import com.storerunner.domain.TicketAction.Decision;
 import com.storerunner.domain.TicketStatus;
 import com.storerunner.error.ApiException;
 import com.storerunner.error.ErrorCode;
+import com.storerunner.push.PushNotifier;
 import com.storerunner.realtime.StoreEventPublisher;
 import com.storerunner.repository.ProductVariantRepository;
 import com.storerunner.repository.StoreRepository;
@@ -51,17 +52,19 @@ public class TicketService {
     private final TicketRepository tickets;
     private final TicketNumberAllocator numbers;
     private final StoreEventPublisher events;
+    private final PushNotifier push;
     private final Clock clock;
     private final TransactionTemplate transaction;
 
     public TicketService(StoreRepository stores, ProductVariantRepository variants, TicketRepository tickets,
-            TicketNumberAllocator numbers, StoreEventPublisher events, Clock clock,
+            TicketNumberAllocator numbers, StoreEventPublisher events, PushNotifier push, Clock clock,
             PlatformTransactionManager transactionManager) {
         this.stores = stores;
         this.variants = variants;
         this.tickets = tickets;
         this.numbers = numbers;
         this.events = events;
+        this.push = push;
         this.clock = clock;
         this.transaction = new TransactionTemplate(transactionManager);
     }
@@ -114,6 +117,7 @@ public class TicketService {
                 request.associateName(), request.zoneLabel(), clock.instant()));
         TicketResponse response = toResponse(ticket);
         events.ticketCreated(response);
+        push.ticketCreated(response);
         return response;
     }
 
@@ -127,6 +131,12 @@ public class TicketService {
     @Transactional
     public TicketResponse found(long ticketId, String runnerName) {
         return simpleTransition(ticketId, TicketAction.FOUND, runnerName);
+    }
+
+    /** Annulation 1 tap par l'associé, uniquement tant qu'aucun runner n'a répondu. */
+    @Transactional
+    public TicketResponse cancel(long ticketId) {
+        return simpleTransition(ticketId, TicketAction.CANCEL, null);
     }
 
     @Transactional
@@ -143,7 +153,19 @@ public class TicketService {
         Instant resolvedAt = action.target().isTerminal() ? now : null;
         int updated = tickets.transition(
                 ticketId, ticket.getStatus(), action.target(), runnerName, resolvedAt, now);
-        return updated == 0 ? toResponse(afterLostRace(ticketId, action)) : publishUpdated(ticketId);
+        if (updated == 0) {
+            return toResponse(afterLostRace(ticketId, action));
+        }
+        TicketResponse response = publishUpdated(ticketId);
+        if (action == TicketAction.FOUND) {
+            push.ticketFound(response, concernsAlternative(ticket.getStatus()));
+        }
+        return response;
+    }
+
+    /** Après acceptation, le runner traite l'alternative ; dans tous les autres cas, l'article demandé. */
+    private static boolean concernsAlternative(TicketStatus before) {
+        return before == TicketStatus.ALTERNATIVE_ACCEPTED;
     }
 
     @Transactional
@@ -153,9 +175,8 @@ public class TicketService {
         if (action.decide(ticket.getStatus()) == Decision.ALREADY_APPLIED) {
             return replayedOutOfStock(ticket);
         }
-        long variantId = ticket.getStatus() == TicketStatus.ALTERNATIVE_ACCEPTED
-                ? ticket.getAlternativeVariantId()
-                : ticket.getRequestedVariantId();
+        boolean onAlternative = concernsAlternative(ticket.getStatus());
+        long variantId = onAlternative ? ticket.getAlternativeVariantId() : ticket.getRequestedVariantId();
         lockVariantOfStore(variantId, ticket.getStoreId());
 
         Instant now = clock.instant();
@@ -167,6 +188,7 @@ public class TicketService {
         TicketResponse updated = publishUpdated(ticketId);
         VariantResponse variant = VariantResponse.from(loadVariant(variantId));
         events.inventoryUpdated(ticket.getStoreId(), variant);
+        push.ticketOutOfStock(updated, onAlternative);
         return new OutOfStockResponse(updated.ticket(), variant);
     }
 
@@ -207,9 +229,12 @@ public class TicketService {
 
         int updated = tickets.proposeAlternative(
                 ticketId, ticket.getStatus(), alternativeVariantId, runnerName, clock.instant());
-        return updated == 0
-                ? replayedProposal(afterLostRace(ticketId, action), alternativeVariantId)
-                : publishUpdated(ticketId);
+        if (updated == 0) {
+            return replayedProposal(afterLostRace(ticketId, action), alternativeVariantId);
+        }
+        TicketResponse response = publishUpdated(ticketId);
+        push.alternativeProposed(response);
+        return response;
     }
 
     /** Une proposition en cours n'est un rejeu que si elle porte sur la même alternative (§3.2). */

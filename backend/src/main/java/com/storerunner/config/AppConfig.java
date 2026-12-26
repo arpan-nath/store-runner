@@ -27,12 +27,13 @@ public class AppConfig {
         return Clock.tick(Clock.systemUTC(), Duration.ofMillis(1));
     }
 
-    /** Dates toujours avec trois décimales, et types JSON stricts ("4" ou 1.5 ne sont pas des entiers). */
+    /** Dates toujours avec trois décimales, et types JSON stricts ("4" ou 1.5 ne sont pas des entiers, 0 n'est pas un ENUM). */
     @Bean
     Jackson2ObjectMapperBuilderCustomizer jsonContract() {
         return builder -> builder
                 .serializerByType(Instant.class, new InstantMillisSerializer())
                 .featuresToDisable(MapperFeature.ALLOW_COERCION_OF_SCALARS, DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                .featuresToEnable(DeserializationFeature.FAIL_ON_NUMBERS_FOR_ENUMS)
                 .postConfigurer(mapper -> mapper.coercionConfigFor(LogicalType.Textual)
                         .setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
                         .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
