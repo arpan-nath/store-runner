@@ -1,16 +1,25 @@
 "use client";
 
 import { useApp } from "@/components/AppProviders";
+import { useStaff } from "@/components/AuthProvider";
+import { RequireAuth } from "@/components/RequireAuth";
 import { Loading } from "@/components/ui";
 import { useDailyStats } from "@/hooks/useDailyStats";
-import { STORE_ID } from "@/lib/config";
 import { formatDay, formatOutOfStockRate, formatResponseDuration } from "@/lib/domain";
 import type { MessageKey } from "@/lib/i18n";
 import type { DailyStatsResponse } from "@/types/api";
 
 export function StatsView() {
+  return (
+    <RequireAuth path="/stats">
+      <StatsScreen />
+    </RequireAuth>
+  );
+}
+
+function StatsScreen() {
   const { locale, t } = useApp();
-  const { stats, refreshing, failed, refresh } = useDailyStats(STORE_ID);
+  const { stats, refreshing, failed, refresh } = useDailyStats(useStaff().storeId);
 
   return (
     <main className="mx-auto flex w-full max-w-5xl flex-col gap-4 px-3 py-4 pb-28 sm:px-4">

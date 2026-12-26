@@ -1,24 +1,17 @@
 "use client";
 
 import { useApp } from "@/components/AppProviders";
+import { useStaff } from "@/components/AuthProvider";
 import { usePushNotifications } from "@/hooks/usePushNotifications";
-import { STORE_ID } from "@/lib/config";
 import type { PushRole } from "@/types/api";
 
-export function PushToggleButton({
-  role,
-  subscriberName,
-  dark = false,
-}: {
-  role: PushRole;
-  subscriberName?: string;
-  dark?: boolean;
-}) {
+export function PushToggleButton({ role, dark = false }: { role: PushRole; dark?: boolean }) {
+  const { storeId, name } = useStaff();
   const { t, toast } = useApp();
   const { status, busy, toggle } = usePushNotifications({
-    storeId: STORE_ID,
+    storeId,
     role,
-    subscriberName,
+    subscriberName: name,
   });
 
   if (status === "unsupported" || status === "disabled") {

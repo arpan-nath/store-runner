@@ -1,11 +1,11 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { AlternativeDrawer } from "@/components/AlternativeDrawer";
 import { useApp, useRealtime } from "@/components/AppProviders";
-import { IdentityGate } from "@/components/IdentityGate";
+import { useStaff } from "@/components/AuthProvider";
 import { PushToggleButton } from "@/components/PushToggleButton";
+import { RequireAuth } from "@/components/RequireAuth";
 import { TicketCard, type RunnerAction } from "@/components/TicketCard";
 import { Loading } from "@/components/ui";
 import { useAction } from "@/hooks/useAction";
@@ -29,15 +29,16 @@ const ALERT_MS = 8000;
 
 export function RunnerView() {
   return (
-    <IdentityGate>
+    <RequireAuth path="/runner">
       <div className="flex-1 bg-neutral-800 text-white">
         <RunnerScreen />
       </div>
-    </IdentityGate>
+    </RequireAuth>
   );
 }
 
 function RunnerScreen() {
+  const { name: runnerName } = useStaff();
   const { profile, updateProfile, locale, t, toast } = useApp();
   const { tickets, products, connection, loading, applyTicket, applyVariant, onTicketEvent } =
     useRealtime();
@@ -45,7 +46,7 @@ function RunnerScreen() {
   const [alert, setAlert] = useState<Ticket | null>(null);
   const [drawerTicketId, setDrawerTicketId] = useState<number | null>(null);
   const [audioReady, setAudioReady] = useState(isAudioUnlocked);
-  const { name: runnerName, soundEnabled } = profile;
+  const { soundEnabled } = profile;
 
   useEffect(() => {
     if (audioReady) return;
@@ -128,13 +129,7 @@ function RunnerScreen() {
         </p>
         <p className="text-sm font-medium text-neutral-300">{connectionLabel(locale, connection)}</p>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <PushToggleButton role="RUNNER" subscriberName={runnerName || undefined} dark />
-          <Link
-            href="/"
-            className="flex min-h-12 items-center rounded-xl bg-neutral-700 px-4 font-semibold"
-          >
-            {runnerName}
-          </Link>
+          <PushToggleButton role="RUNNER" dark />
           <button
             type="button"
             aria-pressed={soundEnabled}

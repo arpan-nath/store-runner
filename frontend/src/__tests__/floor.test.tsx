@@ -18,6 +18,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     createTicket: vi.fn(),
@@ -39,7 +41,7 @@ describe("stock guard", () => {
     ["stockQuantity = 0", /taille 9, Noir : rupture/],
     ["isAvailable = false", /taille 10, Noir : rupture/],
   ])("disables a variant with %s and never creates a ticket", async (_case, name) => {
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     const button = await screen.findByRole("button", { name });
     expect(button).toBeDisabled();
     expect(button).toHaveTextContent("Rupture");
@@ -48,7 +50,7 @@ describe("stock guard", () => {
   });
 
   it("disables a variant as soon as INVENTORY_UPDATED arrives", async () => {
-    const { socket } = renderApp(<FloorView />, catalogue);
+    const { socket } = await renderApp(<FloorView />, catalogue);
     await screen.findByRole("button", { name: /Demander .* taille 8,/ });
     act(() =>
       socket.onInventory(
@@ -66,7 +68,7 @@ describe("stock guard", () => {
 describe("ticket creation", () => {
   it("creates one ticket per tap, even on a double tap", async () => {
     vi.mocked(createTicket).mockResolvedValue(makeTicket());
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await userEvent.dblClick(await screen.findByRole("button", { name: /Demander .* taille 8,/ }));
 
     expect(createTicket).toHaveBeenCalledTimes(1);
@@ -88,7 +90,7 @@ describe("ticket creation", () => {
         timestamp: "2026-12-26T02:20:00.000Z",
       }),
     );
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     const button = await screen.findByRole("button", { name: /Demander .* taille 8,/ });
     const product = makeProduct();
     vi.mocked(getProducts).mockResolvedValue({
@@ -117,7 +119,7 @@ describe("alternative proposed", () => {
     vi.mocked(respondToAlternative).mockResolvedValue(
       makeProposal({ status, updatedAt: "2026-12-26T02:15:00.000Z" }),
     );
-    renderApp(<FloorView />, { ...catalogue, tickets: [makeProposal()] });
+    await renderApp(<FloorView />, { ...catalogue, tickets: [makeProposal()] });
     const banner = await screen.findByRole("alert", { name: /Alternative proposée #017/ });
     expect(banner).toHaveTextContent("Taille 7.5, Noir");
     expect(banner).toHaveTextContent("C-03");
@@ -128,7 +130,7 @@ describe("alternative proposed", () => {
   });
 
   it("does not show another associate's proposal", async () => {
-    renderApp(<FloorView />, {
+    await renderApp(<FloorView />, {
       ...catalogue,
       tickets: [makeProposal({ associateName: "Lina" })],
     });
@@ -137,7 +139,7 @@ describe("alternative proposed", () => {
   });
 
   it("tells the associate when the runner reports the item missing", async () => {
-    const { socket } = renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+    const { socket } = await renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
     await screen.findByText("#017");
     act(() =>
       socket.onTicket(
@@ -151,7 +153,7 @@ describe("alternative proposed", () => {
   });
 
   it("names the accepted alternative when that variant goes out of stock", async () => {
-    const { socket } = renderApp(<FloorView />, {
+    const { socket } = await renderApp(<FloorView />, {
       ...catalogue,
       tickets: [makeProposal({ status: "ALTERNATIVE_ACCEPTED" })],
     });
@@ -180,7 +182,7 @@ describe("one-tap cancel", () => {
     vi.mocked(cancelTicket).mockResolvedValue(
       makeTicket({ status: "CANCELLED", updatedAt: LATER, resolvedAt: LATER }),
     );
-    renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+    await renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
     await userEvent.click(await screen.findByRole("button", cancelButton));
 
     expect(cancelTicket).toHaveBeenCalledExactlyOnceWith(100, "Camille");
@@ -194,7 +196,7 @@ describe("one-tap cancel", () => {
       vi.mocked(cancelTicket).mockRejectedValue(
         new ApiClientError(409, { code, message: "conflict", timestamp: LATER }),
       );
-      renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+      await renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
       const button = await screen.findByRole("button", cancelButton);
       vi.mocked(getTickets).mockClear();
       vi.mocked(getTickets).mockResolvedValue({
@@ -213,14 +215,14 @@ describe("one-tap cancel", () => {
 
   it("keeps the generic message for other failures", async () => {
     vi.mocked(cancelTicket).mockRejectedValue(new Error("boom"));
-    renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
+    await renderApp(<FloorView />, { ...catalogue, tickets: [makeTicket()] });
     await userEvent.click(await screen.findByRole("button", cancelButton));
     expect(await screen.findByText("Erreur du serveur. Réessayez.")).toBeInTheDocument();
     expect(screen.getByText("#017")).toBeInTheDocument();
   });
 
   it("offers no cancel on a FOUND ticket or on another associate's ticket", async () => {
-    renderApp(<FloorView />, {
+    await renderApp(<FloorView />, {
       ...catalogue,
       tickets: [
         makeTicket({ status: "FOUND" }),

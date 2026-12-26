@@ -11,6 +11,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     patchVariantStock: vi.fn(),
@@ -32,7 +34,7 @@ beforeEach(() => {
 
 describe("StockView", () => {
   it("shows each variant with its quantity and requestable state", async () => {
-    renderApp(<StockView />, catalogue);
+    await renderApp(<StockView />, catalogue);
     expect(await screen.findByRole("heading", { name: "Stock rapide" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Air Max 90" })).toBeInTheDocument();
     const row = await variantRow();
@@ -44,7 +46,7 @@ describe("StockView", () => {
 
   it("increments stock with a single PATCH", async () => {
     vi.mocked(patchVariantStock).mockResolvedValue(makeVariant({ stockQuantity: 3 }));
-    renderApp(<StockView />, catalogue);
+    await renderApp(<StockView />, catalogue);
     const row = await variantRow();
     await userEvent.click(row.getByRole("button", { name: `Ajouter 1 : ${sku}` }));
     expect(patchVariantStock).toHaveBeenCalledExactlyOnceWith(42, { stockQuantity: 3 });
@@ -55,7 +57,7 @@ describe("StockView", () => {
     vi.mocked(patchVariantStock).mockResolvedValue(
       makeVariant({ isAvailable: false, updatedAt: "2026-12-26T02:15:00.000Z" }),
     );
-    renderApp(<StockView />, {
+    await renderApp(<StockView />, {
       products: [
         makeProduct({
           variants: [makeVariant({ stockQuantity: 0, isAvailable: true })],

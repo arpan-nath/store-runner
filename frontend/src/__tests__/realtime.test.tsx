@@ -27,7 +27,7 @@ beforeEach(() => {
 });
 
 async function setup() {
-  const hook = renderHook(() => useStoreRealtime(1));
+  const hook = renderHook(() => useStoreRealtime({ storeId: 1, token: "jwt" }));
   await waitFor(() => expect(hook.result.current.loading).toBe(false));
   return hook;
 }
@@ -91,5 +91,41 @@ describe("useStoreRealtime", () => {
     await act(async () => result.current.resync());
     expect(result.current.syncFailed).toBe(true);
     expect(result.current.tickets).toHaveLength(1);
+  });
+
+  it("stays idle without a session and drops data when it ends", async () => {
+    type Session = { storeId: number; token: string } | null;
+    vi.mocked(connectRealtime).mockClear();
+    const { result, rerender } = renderHook(
+      ({ session }: { session: Session }) => useStoreRealtime(session),
+      { initialProps: { session: null as Session } },
+    );
+    await act(async () => result.current.resync());
+    expect(getTickets).not.toHaveBeenCalled();
+    expect(connectRealtime).not.toHaveBeenCalled();
+
+    rerender({ session: { storeId: 1, token: "jwt" } });
+    await waitFor(() => expect(result.current.tickets).toHaveLength(1));
+    expect(connectRealtime).toHaveBeenCalledTimes(1);
+    const { applyTicket, resync } = result.current;
+
+    rerender({ session: { storeId: 2, token: "jwt-2" } });
+    await waitFor(() => expect(getTickets).toHaveBeenLastCalledWith(2, "ACTIVE"));
+    // Réponse REST tardive de l'employé précédent.
+    vi.mocked(getTickets).mockClear();
+    act(() => applyTicket(makeTicket({ id: 500 })));
+    await act(async () => resync());
+    expect(result.current.tickets.map((t) => t.id)).not.toContain(500);
+    expect(getTickets).not.toHaveBeenCalled();
+
+    rerender({ session: null });
+    expect(result.current.tickets).toEqual([]);
+    expect(result.current.products).toEqual([]);
+  });
+
+  it("resyncs when the socket is refused, so an expired token is noticed", async () => {
+    await setup();
+    await act(async () => socket.onRejected());
+    expect(getTickets).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,11 +1,10 @@
 import type { Locale } from "@/lib/i18n";
 
-export type Role = "associate" | "runner";
-
+/** Préférences de l'appareil. L'identité vient de la session (`session.ts`). */
 export interface UserProfile {
-  name: string;
   zone: string;
-  role: Role | null;
+  /** Dernier magasin choisi sur `/login`. */
+  storeCode: string;
   locale: Locale;
   soundEnabled: boolean;
 }
@@ -20,15 +19,12 @@ export const FLOOR_ZONES = [
   "Cabines",
 ] as const;
 
-export const PRESET_NAMES = ["Camille", "Alex", "Sam", "Lina", "Jordan"] as const;
-
-/** `associateName`, `zoneLabel`, `runnerName` : VARCHAR(80). */
+/** Noms d'employés : VARCHAR(80). */
 export const MAX_LABEL_LENGTH = 80;
 
 export const DEFAULT_PROFILE: UserProfile = {
-  name: "",
-  zone: "",
-  role: null,
+  zone: FLOOR_ZONES[0],
+  storeCode: "",
   locale: "fr",
   soundEnabled: true,
 };
@@ -44,11 +40,10 @@ export function parseProfile(raw: string | null): UserProfile {
   try {
     const data: unknown = JSON.parse(raw);
     if (typeof data !== "object" || data === null) return DEFAULT_PROFILE;
-    const { name, zone, role, locale, soundEnabled } = data as Record<string, unknown>;
+    const { zone, storeCode, locale, soundEnabled } = data as Record<string, unknown>;
     return {
-      name: toLabel(name),
-      zone: toLabel(zone),
-      role: role === "associate" || role === "runner" ? role : null,
+      zone: FLOOR_ZONES.find((known) => known === zone) ?? DEFAULT_PROFILE.zone,
+      storeCode: toLabel(storeCode),
       locale: locale === "en" ? "en" : "fr",
       soundEnabled: soundEnabled !== false,
     };

@@ -12,9 +12,12 @@ const FAILURES_BEFORE_DISCONNECTED = 3;
 export interface RealtimeOptions {
   url: string;
   storeId: number;
+  token: string;
   onStatus: (status: ConnectionStatus) => void;
   /** Appelé à chaque connexion établie, une fois les abonnements posés. */
   onConnected: () => void;
+  /** Le serveur a refusé la connexion (trame ERROR) ; une fois par série d'échecs. */
+  onRejected: () => void;
   onTicket: (type: TicketWsEvent["type"], ticket: Ticket) => void;
   onInventory: (variant: Variant) => void;
 }
@@ -42,12 +45,15 @@ export function parseEnvelope<T extends TicketWsEvent | InventoryWsEvent>(
 }
 
 export function connectRealtime(options: RealtimeOptions): RealtimeConnection {
-  const { url, storeId, onStatus, onConnected, onTicket, onInventory } = options;
+  const { url, storeId, token, onStatus, onConnected, onRejected, onTicket, onInventory } =
+    options;
   let closed = false;
   let failures = 0;
+  let rejected = false;
 
   const client = new Client({
     brokerURL: url,
+    connectHeaders: { Authorization: `Bearer ${token}` },
     heartbeatIncoming: HEARTBEAT_MS,
     heartbeatOutgoing: HEARTBEAT_MS,
     reconnectDelay: RECONNECT_DELAY_MS,
@@ -55,6 +61,7 @@ export function connectRealtime(options: RealtimeOptions): RealtimeConnection {
     onConnect: () => {
       if (closed) return;
       failures = 0;
+      rejected = false;
       client.subscribe(`/topic/stores/${storeId}/tickets`, (message) => {
         const event = parseEnvelope<TicketWsEvent>(message, storeId, [
           "TICKET_CREATED",
@@ -68,6 +75,11 @@ export function connectRealtime(options: RealtimeOptions): RealtimeConnection {
       });
       onStatus("connected");
       onConnected();
+    },
+    onStompError: () => {
+      if (closed || rejected) return;
+      rejected = true;
+      onRejected();
     },
     onWebSocketClose: () => {
       if (closed) return;

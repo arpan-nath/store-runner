@@ -12,6 +12,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     getDailyStats: vi.fn(),
@@ -70,7 +72,7 @@ beforeEach(() => {
 
 describe("/stats", () => {
   it("renders the KPIs and the most out-of-stock variants", async () => {
-    renderApp(<StatsView />);
+    await renderApp(<StatsView />);
     for (const [label, value] of [
       ["Demandes", "24"],
       ["En cours", "3"],
@@ -96,13 +98,13 @@ describe("/stats", () => {
 
   it("shows an average under a minute in seconds", async () => {
     vi.mocked(getDailyStats).mockResolvedValue(makeStats({ avgResponseSeconds: 48 }));
-    renderApp(<StatsView />);
+    await renderApp(<StatsView />);
     expect(await valueOf("Réponse moyenne")).toHaveTextContent("48s");
   });
 
   it("renders a day without tickets", async () => {
     vi.mocked(getDailyStats).mockResolvedValue(EMPTY);
-    renderApp(<StatsView />);
+    await renderApp(<StatsView />);
     expect(await valueOf("Demandes")).toHaveTextContent("0");
     expect(await valueOf("Réponse moyenne")).toHaveTextContent("—");
     expect(await valueOf("Taux de rupture")).toHaveTextContent("0%");
@@ -111,7 +113,7 @@ describe("/stats", () => {
   });
 
   it("refetches on a ticket event", async () => {
-    const { socket } = renderApp(<StatsView />);
+    const { socket } = await renderApp(<StatsView />);
     await valueOf("Demandes");
     expect(getDailyStats).toHaveBeenCalledTimes(1);
     vi.mocked(getDailyStats).mockResolvedValue(makeStats({ totalTickets: 25 }));
@@ -121,7 +123,7 @@ describe("/stats", () => {
   });
 
   it("coalesces a burst of events into one extra request", async () => {
-    const { socket } = renderApp(<StatsView />);
+    const { socket } = await renderApp(<StatsView />);
     await valueOf("Demandes");
     await act(async () => {
       for (const id of [1, 2, 3, 4]) socket.onTicket("TICKET_UPDATED", makeTicket({ id }));
@@ -130,7 +132,7 @@ describe("/stats", () => {
   });
 
   it("keeps the last stats after a failed refresh and recovers", async () => {
-    renderApp(<StatsView />);
+    await renderApp(<StatsView />);
     await valueOf("Demandes");
     vi.mocked(getDailyStats).mockRejectedValueOnce(new Error("offline"));
     const refresh = screen.getByRole("button", { name: "Actualiser" });

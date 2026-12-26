@@ -17,6 +17,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     getVapidPublicKey: vi.fn(),
@@ -87,7 +89,7 @@ async function tapToggle(name: string) {
 
 describe("push notifications", () => {
   it("subscribes the runner, then unsubscribes", async () => {
-    renderApp(<RunnerView />);
+    await renderApp(<RunnerView />);
     await tapToggle("Push coupé");
 
     const on = await screen.findByRole("button", { name: "Push activé" });
@@ -107,7 +109,7 @@ describe("push notifications", () => {
 
   it("reflects an existing subscription and attaches it to the current station", async () => {
     current = subscription;
-    renderApp(<FloorView />);
+    await renderApp(<FloorView />);
     expect(await screen.findByRole("button", { name: "Push activé" })).toBeEnabled();
     expect(subscribePush).toHaveBeenCalledExactlyOnceWith({ ...PAYLOAD, role: "ASSOCIATE" });
     expect(requestPermission).not.toHaveBeenCalled();
@@ -115,7 +117,7 @@ describe("push notifications", () => {
 
   it("explains a denied permission", async () => {
     requestPermission.mockResolvedValue("denied");
-    renderApp(<RunnerView />);
+    await renderApp(<RunnerView />);
     await tapToggle("Push coupé");
     expect(await screen.findByText(/Notifications bloquées/)).toBeInTheDocument();
     expect(subscribe).not.toHaveBeenCalled();
@@ -124,7 +126,7 @@ describe("push notifications", () => {
 
   it("rolls the subscription back when the server rejects it", async () => {
     vi.mocked(subscribePush).mockRejectedValue(new Error("offline"));
-    renderApp(<RunnerView />);
+    await renderApp(<RunnerView />);
     await tapToggle("Push coupé");
     expect(await screen.findByText(/Impossible de modifier les notifications/)).toBeInTheDocument();
     expect(subscription.unsubscribe).toHaveBeenCalledTimes(1);
@@ -133,7 +135,7 @@ describe("push notifications", () => {
 
   it("degrades when the server has no VAPID key", async () => {
     vi.mocked(getVapidPublicKey).mockResolvedValue({ enabled: false, publicKey: null });
-    renderApp(<RunnerView />);
+    await renderApp(<RunnerView />);
     expect(await screen.findByText("Push non configuré")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^Push/ })).not.toBeInTheDocument();
     expect(register).not.toHaveBeenCalled();
@@ -141,7 +143,7 @@ describe("push notifications", () => {
 
   it("degrades when the browser has no push support", async () => {
     Reflect.deleteProperty(navigator, "serviceWorker");
-    renderApp(<FloorView />);
+    await renderApp(<FloorView />);
     expect(await screen.findByText("Push non supporté")).toBeInTheDocument();
     expect(getVapidPublicKey).not.toHaveBeenCalled();
   });

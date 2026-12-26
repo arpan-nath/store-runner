@@ -11,6 +11,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     createTicket: vi.fn(),
@@ -40,7 +42,7 @@ const scanned = async () => within(await screen.findByRole("region", { name: "Ar
 
 describe("manual code entry", () => {
   it("focuses the input when the camera cannot scan", async () => {
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await openScanner();
     expect(await screen.findByText(/n'est pas disponible sur cet appareil/)).toBeInTheDocument();
     expect(screen.getByLabelText("Code-barres ou SKU")).toHaveFocus();
@@ -52,7 +54,7 @@ describe("manual code entry", () => {
       matchedVariantId: 42,
     });
     vi.mocked(createTicket).mockResolvedValue(makeTicket());
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     // Une recherche en cours masque l'article : le scan doit la remplacer.
     await userEvent.type(await screen.findByRole("searchbox"), "zzz");
     await screen.findByText("Aucun article ne correspond.");
@@ -80,7 +82,7 @@ describe("manual code entry", () => {
     ["isAvailable = false", 45, "10"],
   ])("blocks a matched variant with %s", async (_case, matchedVariantId, size) => {
     vi.mocked(lookupProductByCode).mockResolvedValue({ product: makeProduct(), matchedVariantId });
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await lookUp("123");
     const section = await scanned();
     expect(section.getByRole("alert")).toHaveTextContent(`Taille ${size}, Noir : rupture`);
@@ -96,7 +98,7 @@ describe("manual code entry", () => {
       product: makeProduct({ id: 20, name: "Gazelle", variants: [variant] }),
       matchedVariantId: 90,
     });
-    const { socket } = renderApp(<FloorView />, catalogue);
+    const { socket } = await renderApp(<FloorView />, catalogue);
     await lookUp("456");
     const section = await scanned();
     expect(section.getByRole("button", { current: true })).toBeEnabled();
@@ -112,7 +114,7 @@ describe("manual code entry", () => {
     vi.mocked(lookupProductByCode).mockRejectedValue(
       new ApiClientError(404, { code: "PRODUCT_NOT_FOUND", message: "?", timestamp: "t" }),
     );
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await lookUp("000");
     expect(await screen.findByText("Article introuvable")).toBeInTheDocument();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
@@ -126,7 +128,7 @@ describe("manual code entry", () => {
         deliver = resolve;
       }),
     );
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await lookUp(SKU);
     await userEvent.keyboard("{Escape}");
     await act(async () => deliver({ product: makeProduct(), matchedVariantId: 42 }));
@@ -169,7 +171,7 @@ describe("camera", () => {
       product: makeProduct(),
       matchedVariantId: 42,
     });
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await userEvent.click(await screen.findByRole("button", { name: "Scanner" }));
     await scanned();
     expect(getUserMedia).toHaveBeenCalledExactlyOnceWith({
@@ -180,7 +182,7 @@ describe("camera", () => {
   });
 
   it("releases the camera when the scanner is closed", async () => {
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await openScanner();
     await screen.findByText(/Visez le code-barres/);
     expect(stopTrack).not.toHaveBeenCalled();
@@ -195,7 +197,7 @@ describe("camera", () => {
         grant = () => resolve({ getTracks: () => [{ stop: stopTrack }] });
       }),
     );
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await openScanner();
     await waitFor(() => expect(getUserMedia).toHaveBeenCalled());
     await userEvent.keyboard("{Escape}");
@@ -208,7 +210,7 @@ describe("camera", () => {
     ["NotFoundError", /Aucune caméra utilisable/],
   ])("falls back to manual entry on %s", async (name, message) => {
     getUserMedia.mockRejectedValue(new DOMException("x", name));
-    renderApp(<FloorView />, catalogue);
+    await renderApp(<FloorView />, catalogue);
     await openScanner();
     expect(await screen.findByText(message)).toBeInTheDocument();
     expect(screen.getByLabelText("Code-barres ou SKU")).toHaveFocus();

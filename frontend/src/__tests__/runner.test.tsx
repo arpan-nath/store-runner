@@ -23,6 +23,8 @@ vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
   return {
     ApiClientError: actual.ApiClientError,
+    isUnauthorized: actual.isUnauthorized,
+    getMe: vi.fn(),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     getProductAlternatives: vi.fn(),
@@ -46,7 +48,7 @@ describe("PENDING ticket", () => {
     vi.mocked(markTicketFound).mockResolvedValue(
       makeTicket({ status: "FOUND", updatedAt: LATER }),
     );
-    renderApp(<RunnerView />, pending);
+    await renderApp(<RunnerView />, pending);
     await userEvent.click(await button("J'ai l'item"));
     expect(markTicketFound).toHaveBeenCalledExactlyOnceWith(100, "Camille");
     expect(await button("Livré")).toBeInTheDocument();
@@ -57,7 +59,7 @@ describe("PENDING ticket", () => {
       ticket: makeTicket({ status: "OUT_OF_STOCK", updatedAt: LATER, requestedVariant: undefined }),
       variant: makeVariant({ stockQuantity: 0, isAvailable: false, updatedAt: LATER }),
     });
-    renderApp(<RunnerView />, pending);
+    await renderApp(<RunnerView />, pending);
     await userEvent.click(await button("Je n'ai pas l'item"));
     expect(markTicketOutOfStock).toHaveBeenCalledExactlyOnceWith(100, "Camille");
     expect(await screen.findByText("Aucune demande en attente")).toBeInTheDocument();
@@ -70,7 +72,7 @@ describe("PENDING ticket", () => {
       items: [ALTERNATIVE],
     });
     vi.mocked(proposeTicketAlternative).mockResolvedValue(makeProposal({ updatedAt: LATER }));
-    renderApp(<RunnerView />, pending);
+    await renderApp(<RunnerView />, pending);
     await userEvent.click(await button("Proposer une alternative"));
 
     const dialog = await screen.findByRole("dialog");
@@ -89,7 +91,7 @@ describe("PENDING ticket", () => {
       excludeVariantId: 42,
       items: [ALTERNATIVE],
     });
-    const { socket } = renderApp(<RunnerView />, pending);
+    const { socket } = await renderApp(<RunnerView />, pending);
     await userEvent.click(await button("Proposer une alternative"));
     await button("Proposer taille 7.5, Noir");
     act(() =>
@@ -104,7 +106,7 @@ describe("other statuses", () => {
     vi.mocked(completeTicket).mockResolvedValue(
       makeTicket({ status: "COMPLETED", updatedAt: LATER }),
     );
-    renderApp(<RunnerView />, { ...pending, tickets: [makeTicket({ status: "FOUND" })] });
+    await renderApp(<RunnerView />, { ...pending, tickets: [makeTicket({ status: "FOUND" })] });
     expect(screen.queryByRole("button", { name: "J'ai l'item" })).not.toBeInTheDocument();
     await userEvent.click(await button("Livré"));
     expect(completeTicket).toHaveBeenCalledExactlyOnceWith(100, "Camille");
@@ -112,7 +114,7 @@ describe("other statuses", () => {
   });
 
   it("shows the accepted alternative's location, with no new proposal possible", async () => {
-    renderApp(<RunnerView />, {
+    await renderApp(<RunnerView />, {
       ...pending,
       tickets: [makeProposal({ status: "ALTERNATIVE_ACCEPTED" })],
     });
@@ -125,7 +127,7 @@ describe("other statuses", () => {
   });
 
   it("offers no action while waiting for the associate", async () => {
-    renderApp(<RunnerView />, { ...pending, tickets: [makeProposal()] });
+    await renderApp(<RunnerView />, { ...pending, tickets: [makeProposal()] });
     const card = await screen.findByRole("article", { name: "#017" });
     expect(within(card).queryAllByRole("button")).toHaveLength(0);
   });
@@ -134,7 +136,7 @@ describe("other statuses", () => {
     vi.mocked(markTicketFound).mockResolvedValue(
       makeProposal({ status: "FOUND", updatedAt: LATER }),
     );
-    renderApp(<RunnerView />, {
+    await renderApp(<RunnerView />, {
       ...pending,
       tickets: [makeProposal({ status: "ALTERNATIVE_DECLINED" })],
     });
@@ -150,7 +152,7 @@ describe("other statuses", () => {
 
 describe("queue", () => {
   it("shows oldest first and alerts once on TICKET_CREATED", async () => {
-    const { socket } = renderApp(<RunnerView />, pending);
+    const { socket } = await renderApp(<RunnerView />, pending);
     await screen.findByRole("article", { name: "#017" });
     const created = makeTicket({
       id: 101,
@@ -174,7 +176,7 @@ describe("queue", () => {
       excludeVariantId: 42,
       items: [ALTERNATIVE],
     });
-    const { socket } = renderApp(<RunnerView />, { products: [makeProduct()] });
+    const { socket } = await renderApp(<RunnerView />, { products: [makeProduct()] });
     await screen.findByText("Aucune demande en attente");
     act(() => socket.onTicket("TICKET_CREATED", makeTicket()));
     await userEvent.click(await button("Proposer une alternative"));
