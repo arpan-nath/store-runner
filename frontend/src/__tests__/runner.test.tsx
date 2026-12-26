@@ -1,0 +1,167 @@
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RunnerView } from "@/components/RunnerView";
+import {
+  completeTicket,
+  getProductAlternatives,
+  markTicketFound,
+  markTicketOutOfStock,
+  proposeTicketAlternative,
+} from "@/lib/api";
+import { playChime } from "@/lib/sound";
+import { ALTERNATIVE, makeProduct, makeProposal, makeTicket, makeVariant } from "./fixtures";
+import { renderApp } from "./harness";
+
+vi.mock("@/lib/ws");
+vi.mock("@/lib/sound", () => ({
+  isAudioUnlocked: () => true,
+  unlockAudio: () => Promise.resolve(true),
+  playChime: vi.fn(),
+}));
+vi.mock("@/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api")>();
+  return {
+    ApiClientError: actual.ApiClientError,
+    getProducts: vi.fn(),
+    getTickets: vi.fn(),
+    getProductAlternatives: vi.fn(),
+    markTicketFound: vi.fn(),
+    markTicketOutOfStock: vi.fn(),
+    proposeTicketAlternative: vi.fn(),
+    completeTicket: vi.fn(),
+  };
+});
+
+const LATER = "2026-12-26T02:15:00.000Z";
+const pending = { products: [makeProduct()], tickets: [makeTicket()] };
+const button = (name: string) => screen.findByRole("button", { name });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("PENDING ticket", () => {
+  it("marks the item as found", async () => {
+    vi.mocked(markTicketFound).mockResolvedValue(
+      makeTicket({ status: "FOUND", updatedAt: LATER }),
+    );
+    renderApp(<RunnerView />, pending);
+    await userEvent.click(await button("J'ai l'item"));
+    expect(markTicketFound).toHaveBeenCalledExactlyOnceWith(100, "Camille");
+    expect(await button("Livré")).toBeInTheDocument();
+  });
+
+  it("reports out of stock and removes the ticket from the queue", async () => {
+    vi.mocked(markTicketOutOfStock).mockResolvedValue({
+      ticket: makeTicket({ status: "OUT_OF_STOCK", updatedAt: LATER, requestedVariant: undefined }),
+      variant: makeVariant({ stockQuantity: 0, isAvailable: false, updatedAt: LATER }),
+    });
+    renderApp(<RunnerView />, pending);
+    await userEvent.click(await button("Je n'ai pas l'item"));
+    expect(markTicketOutOfStock).toHaveBeenCalledExactlyOnceWith(100, "Camille");
+    expect(await screen.findByText("Aucune demande en attente")).toBeInTheDocument();
+  });
+
+  it("loads alternatives in the drawer and proposes one in a single tap", async () => {
+    vi.mocked(getProductAlternatives).mockResolvedValue({
+      productId: 10,
+      excludeVariantId: 42,
+      items: [ALTERNATIVE],
+    });
+    vi.mocked(proposeTicketAlternative).mockResolvedValue(makeProposal({ updatedAt: LATER }));
+    renderApp(<RunnerView />, pending);
+    await userEvent.click(await button("Proposer une alternative"));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(getProductAlternatives).toHaveBeenCalledWith(10, 42);
+    await userEvent.click(
+      await within(dialog).findByRole("button", { name: "Proposer taille 7.5, Noir" }),
+    );
+    expect(proposeTicketAlternative).toHaveBeenCalledExactlyOnceWith(100, "Camille", 43);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.getByText("En attente de réponse de l'associé…")).toBeInTheDocument();
+  });
+
+  it("removes an alternative that sells out while the drawer is open", async () => {
+    vi.mocked(getProductAlternatives).mockResolvedValue({
+      productId: 10,
+      excludeVariantId: 42,
+      items: [ALTERNATIVE],
+    });
+    const { socket } = renderApp(<RunnerView />, pending);
+    await userEvent.click(await button("Proposer une alternative"));
+    await button("Proposer taille 7.5, Noir");
+    act(() =>
+      socket.onInventory({ ...ALTERNATIVE, stockQuantity: 0, isAvailable: false, updatedAt: LATER }),
+    );
+    expect(await screen.findByText(/Aucune autre taille ou couleur/)).toBeInTheDocument();
+  });
+});
+
+describe("other statuses", () => {
+  it("delivers a FOUND ticket", async () => {
+    vi.mocked(completeTicket).mockResolvedValue(
+      makeTicket({ status: "COMPLETED", updatedAt: LATER }),
+    );
+    renderApp(<RunnerView />, { ...pending, tickets: [makeTicket({ status: "FOUND" })] });
+    expect(screen.queryByRole("button", { name: "J'ai l'item" })).not.toBeInTheDocument();
+    await userEvent.click(await button("Livré"));
+    expect(completeTicket).toHaveBeenCalledExactlyOnceWith(100, "Camille");
+    expect(await screen.findByText("Aucune demande en attente")).toBeInTheDocument();
+  });
+
+  it("shows the accepted alternative's location, with no new proposal possible", async () => {
+    renderApp(<RunnerView />, {
+      ...pending,
+      tickets: [makeProposal({ status: "ALTERNATIVE_ACCEPTED" })],
+    });
+    expect(await screen.findByText("C-03")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "J'ai l'item" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Je n'ai pas l'item" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Proposer une alternative" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers no action while waiting for the associate", async () => {
+    renderApp(<RunnerView />, { ...pending, tickets: [makeProposal()] });
+    const card = await screen.findByRole("article", { name: "#017" });
+    expect(within(card).queryAllByRole("button")).toHaveLength(0);
+  });
+});
+
+describe("queue", () => {
+  it("shows oldest first and alerts once on TICKET_CREATED", async () => {
+    const { socket } = renderApp(<RunnerView />, pending);
+    await screen.findByRole("article", { name: "#017" });
+    const created = makeTicket({
+      id: 101,
+      ticketNumber: 18,
+      createdAt: "2026-12-26T02:11:00.000Z",
+    });
+    act(() => socket.onTicket("TICKET_CREATED", created));
+    act(() => socket.onTicket("TICKET_CREATED", created));
+
+    expect(playChime).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("Nouvelle demande #018");
+    expect(screen.getAllByRole("article").map((el) => el.getAttribute("aria-label"))).toEqual([
+      "#017",
+      "#018",
+    ]);
+  });
+
+  it("keeps a single alert when the drawer opens on the ticket just announced", async () => {
+    vi.mocked(getProductAlternatives).mockResolvedValue({
+      productId: 10,
+      excludeVariantId: 42,
+      items: [ALTERNATIVE],
+    });
+    const { socket } = renderApp(<RunnerView />, { products: [makeProduct()] });
+    await screen.findByText("Aucune demande en attente");
+    act(() => socket.onTicket("TICKET_CREATED", makeTicket()));
+    await userEvent.click(await button("Proposer une alternative"));
+    await userEvent.click(await button("Fermer"));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+});
