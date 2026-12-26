@@ -22,6 +22,9 @@ public interface PushSubscriptionRepository extends JpaRepository<PushSubscripti
               and (s.subscriberName is null or lower(s.subscriberName) = lower(:associateName))""")
     List<PushSubscription> findForAssociate(long storeId, String associateName);
 
+    @Query("select s.storeId from PushSubscription s where s.endpoint = :endpoint")
+    Optional<Long> findStoreId(String endpoint);
+
     /** Sans effet si l'abonnement n'existe plus. Ouvre sa propre transaction si nécessaire. */
     @Transactional
     @Modifying(flushAutomatically = true, clearAutomatically = true)

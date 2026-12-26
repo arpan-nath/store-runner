@@ -1,10 +1,12 @@
 package com.storerunner.service;
 
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.auth.StoreAccess;
 import com.storerunner.domain.PushSubscription;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.error.ApiException;
 import com.storerunner.push.PushEndpointValidator;
 import com.storerunner.repository.PushSubscriptionRepository;
-import com.storerunner.repository.StoreRepository;
 import com.storerunner.web.dto.PushSubscribeRequest;
 import com.storerunner.web.dto.PushSubscriptionResponse;
 import java.time.Clock;
@@ -22,15 +24,15 @@ public class PushSubscriptionService {
 
     public record Result(PushSubscriptionResponse subscription, boolean created) {}
 
-    private final StoreRepository stores;
+    private final StoreAccess access;
     private final PushSubscriptionRepository subscriptions;
     private final PushEndpointValidator endpoints;
     private final Clock clock;
     private final TransactionTemplate transaction;
 
-    public PushSubscriptionService(StoreRepository stores, PushSubscriptionRepository subscriptions,
+    public PushSubscriptionService(StoreAccess access, PushSubscriptionRepository subscriptions,
             PushEndpointValidator endpoints, Clock clock, PlatformTransactionManager transactionManager) {
-        this.stores = stores;
+        this.access = access;
         this.subscriptions = subscriptions;
         this.endpoints = endpoints;
         this.clock = clock;
@@ -38,7 +40,11 @@ public class PushSubscriptionService {
     }
 
     /** Upsert par endpoint. Si une requête concurrente vient de le créer, la seconde tentative le met à jour. */
-    public Result subscribe(PushSubscribeRequest request) {
+    public Result subscribe(AuthenticatedStaff staff, PushSubscribeRequest request) {
+        if (staff.role() != StaffRole.MANAGER && !staff.role().name().equals(request.role().name())) {
+            throw ApiException.forbidden("Abonnement réservé au rôle " + request.role() + ".");
+        }
+        access.requireStore(staff, request.storeId());
         if (!endpoints.isAllowed(request.endpoint())) {
             throw ApiException.validation("endpoint : service Web Push non autorisé");
         }
@@ -54,9 +60,6 @@ public class PushSubscriptionService {
 
     private Result upsert(PushSubscribeRequest request) {
         long storeId = request.storeId();
-        if (!stores.existsById(storeId)) {
-            throw ApiException.storeNotFound(storeId);
-        }
         Instant now = clock.instant();
         Optional<PushSubscription> existing = subscriptions.findByEndpoint(request.endpoint());
         existing.ifPresent(s -> s.update(storeId, request.role(), request.subscriberName(), request.keys().p256dh(),
@@ -72,7 +75,9 @@ public class PushSubscriptionService {
         return cause.toLowerCase(Locale.ROOT).contains("uk_push_subscriptions_endpoint");
     }
 
-    public void unsubscribe(String endpoint) {
+    /** Un abonnement inconnu est ignoré ; celui d'un autre magasin est protégé. */
+    public void unsubscribe(AuthenticatedStaff staff, String endpoint) {
+        subscriptions.findStoreId(endpoint).ifPresent(storeId -> access.requireOwned(staff, storeId));
         subscriptions.deleteByEndpoint(endpoint);
     }
 }

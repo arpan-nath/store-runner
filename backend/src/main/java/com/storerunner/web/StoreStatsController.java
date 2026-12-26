@@ -1,5 +1,8 @@
 package com.storerunner.web;
 
+import com.storerunner.auth.AllowedRoles;
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.service.StoreStatsService;
 import com.storerunner.web.dto.StoreStatsResponse;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -16,7 +19,8 @@ public class StoreStatsController {
     }
 
     @GetMapping("/api/v1/stores/{storeId}/stats/today")
-    StoreStatsResponse today(@PathVariable long storeId) {
-        return stats.today(storeId);
+    @AllowedRoles({StaffRole.ASSOCIATE, StaffRole.RUNNER})
+    StoreStatsResponse today(AuthenticatedStaff staff, @PathVariable long storeId) {
+        return stats.today(staff, storeId);
     }
 }

@@ -25,6 +25,22 @@ public class Product {
 
     protected Product() {}
 
+    public Product(long storeId, String sku, String name, String brand, String category, String imageUrl,
+            Instant now) {
+        this.storeId = storeId;
+        this.createdAt = now;
+        update(sku, name, brand, category, imageUrl);
+    }
+
+    public final void update(
+            String newSku, String newName, String newBrand, String newCategory, String newImageUrl) {
+        this.sku = newSku;
+        this.name = newName;
+        this.brand = newBrand;
+        this.category = newCategory;
+        this.imageUrl = newImageUrl;
+    }
+
     public Long getId() {
         return id;
     }

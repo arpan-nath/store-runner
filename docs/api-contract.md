@@ -21,6 +21,9 @@ Contrat partagé Backend / Frontend. Les noms de champs JSON sont en **camelCase
 | `image_url` | `imageUrl` |
 | `product_id` | `productId` |
 | `subscriber_name` | `subscriberName` |
+| `is_active` | `isActive` |
+
+`staff_members.pin_hash` n'est jamais exposé.
 
 Horodatages : ISO-8601 UTC (`2026-12-26T02:20:00.000Z`).  
 Les colonnes `DATETIME(3)` sont stockées en UTC. La session MySQL et l'application utilisent `time_zone = '+00:00'`.  
@@ -52,15 +55,25 @@ Toute erreur HTTP renvoie :
 | HTTP | `code` | Quand |
 | --- | --- | --- |
 | 400 | `VALIDATION_ERROR` | Corps ou query invalide (champ manquant, type incorrect, `stockQuantity < 0`) |
+| 401 | `UNAUTHORIZED` | JWT absent, invalide, expiré ou révoqué (§8.2) |
+| 401 | `INVALID_CREDENTIALS` | Connexion refusée : magasin inconnu, PIN erroné ou membre inactif (§4.19) |
+| 403 | `FORBIDDEN` | Rôle insuffisant, ou ressource d'un autre magasin (§8.3, §8.4) |
 | 404 | `STORE_NOT_FOUND` | `storeId` inconnu |
 | 404 | `PRODUCT_NOT_FOUND` | `productId` inconnu, ou aucun produit pour le `code` recherché (§4.12) |
 | 404 | `VARIANT_NOT_FOUND` | `variantId` inconnu |
 | 404 | `TICKET_NOT_FOUND` | `ticketId` inconnu |
+| 404 | `STAFF_NOT_FOUND` | `staffId` inconnu |
 | 409 | `VARIANT_OUT_OF_STOCK` | Garde-fou stock : `stockQuantity <= 0` **ou** `isAvailable = false` |
 | 409 | `INVALID_TICKET_TRANSITION` | Transition d'état interdite |
 | 409 | `ALTERNATIVE_INVALID` | Alternative hors produit, identique à la variante demandée, ou magasin différent |
 | 409 | `TICKET_ALREADY_RESOLVED` | Action sur un ticket terminal (`OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`) |
 | 409 | `TICKET_CONFLICT` | Annulation (`/cancel`) d'un ticket qui n'est plus `PENDING` |
+| 409 | `STAFF_NAME_EXISTS` | Nom déjà pris dans le magasin (sans tenir compte de la casse) |
+| 409 | `PIN_ALREADY_IN_USE` | PIN déjà utilisé par un membre actif du magasin |
+| 409 | `LAST_MANAGER_REQUIRED` | Désactivation ou rétrogradation du dernier `MANAGER` actif |
+| 409 | `PRODUCT_SKU_EXISTS` | `sku` produit déjà présent dans le magasin |
+| 409 | `VARIANT_CONFLICT` | `variantSku` déjà présent dans le magasin, ou couple (`size`, `color`) déjà présent sur le produit |
+| 429 | `RATE_LIMITED` | Trop de connexions échouées pour ce magasin et cette adresse IP (§4.19) |
 | 500 | `INTERNAL_ERROR` | Erreur non prévue |
 
 ---
@@ -112,7 +125,7 @@ Si la transaction échoue, aucun des deux enregistrements n'est modifié. Les de
 
 ### 2.3 Zéro texte libre
 
-`associateName`, `zoneLabel` et `runnerName` proviennent de listes prédéfinies côté client (badges / zones du magasin). L'API exige des chaînes non vides, max 80 caractères (`VARCHAR(80)`), sans imposer le catalogue.
+`associateName`, `zoneLabel` et `runnerName` proviennent de listes prédéfinies côté client (badges / zones du magasin). `zoneLabel` est obligatoire. `associateName` et `runnerName` sont facultatifs : omis, `null` ou vides, ils prennent le `name` du JWT. Max 80 caractères (`VARCHAR(80)`), sans imposer le catalogue.
 
 ### 2.4 Numérotation KDS
 
@@ -167,7 +180,7 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
 | Action | Depuis | Vers | Effets |
 | --- | --- | --- | --- |
 | `POST /tickets` | — | `PENDING` | Crée le ticket si la variante est demandable |
-| `POST .../found` | `PENDING` | `FOUND` | `runnerName` obligatoire |
+| `POST .../found` | `PENDING` | `FOUND` | `runnerName` renseigné (par défaut : nom du JWT) |
 | `POST .../found` | `ALTERNATIVE_ACCEPTED` | `FOUND` | Runner a l'alternative en main |
 | `POST .../found` | `ALTERNATIVE_DECLINED` | `FOUND` | Runner a finalement l'article d'origine |
 | `POST .../out-of-stock` | `PENDING` | `OUT_OF_STOCK` | Atomique : variante demandée → 0 / indisponible |
@@ -238,7 +251,9 @@ Retry identique après timeout réseau :
 
 Préfixe commun : `/api/v1`.  
 `Content-Type: application/json` sur les corps.  
-Pas d'authentification en v1 (ajout ultérieur).
+Tous les endpoints exigent `Authorization: Bearer <token>`, sauf `GET /health`, `GET /stores` et `POST /auth/pin-login`. Rôles et cloisonnement par magasin : §8.
+
+Chaque endpoint protégé peut donc répondre `401 UNAUTHORIZED` et `403 FORBIDDEN`, en plus des erreurs listées ci-dessous. Le rôle est contrôlé avant le corps de la requête.
 
 ### 4.1 `GET /api/v1/health`
 
@@ -477,7 +492,7 @@ Création d'un ticket Associé (1 à 3 taps : produit → variante → envoi).
 | --- | --- | --- |
 | `storeId` | number | requis, magasin existant |
 | `requestedVariantId` | number | requis, variante du même magasin |
-| `associateName` | string | requis, non vide, max 80 |
+| `associateName` | string | optionnel, max 80 ; omis, `null` ou vide → `name` du JWT |
 | `zoneLabel` | string | requis, non vide, max 80 |
 
 **Réponse `201`** : objet ticket (même forme qu'un élément de §4.5), `status = PENDING`.
@@ -496,7 +511,7 @@ Après succès : événement WebSocket ticket `TICKET_CREATED`.
 
 Action Runner : « J'ai l'item ».
 
-**Corps**
+**Corps** (optionnel : corps absent, `{}` ou)
 
 ```json
 {
@@ -506,7 +521,7 @@ Action Runner : « J'ai l'item ».
 
 | Champ | Type | Règles |
 | --- | --- | --- |
-| `runnerName` | string | requis, non vide, max 80 |
+| `runnerName` | string | optionnel, max 80 ; omis, `null` ou vide → `name` du JWT |
 
 **Réponse `200`** : ticket `status = FOUND`.
 
@@ -524,7 +539,7 @@ Transitions : `PENDING` \| `ALTERNATIVE_ACCEPTED` \| `ALTERNATIVE_DECLINED` → 
 
 Action Runner : « Je n'ai pas l'item ». Effet de bord atomique §2.2.
 
-**Corps**
+**Corps** (optionnel : corps absent, `{}` ou)
 
 ```json
 {
@@ -534,7 +549,7 @@ Action Runner : « Je n'ai pas l'item ». Effet de bord atomique §2.2.
 
 | Champ | Type | Règles |
 | --- | --- | --- |
-| `runnerName` | string | requis, non vide, max 80 |
+| `runnerName` | string | optionnel, max 80 ; omis, `null` ou vide → `name` du JWT |
 
 **Réponse `200`**
 
@@ -591,7 +606,7 @@ Action Runner : « Proposer une alternative ».
 
 | Champ | Type | Règles |
 | --- | --- | --- |
-| `runnerName` | string | requis, non vide, max 80 |
+| `runnerName` | string | optionnel, max 80 ; omis, `null` ou vide → `name` du JWT |
 | `alternativeVariantId` | number | requis |
 
 Règles sur `alternativeVariantId` :
@@ -654,7 +669,7 @@ Clôture après remise de l'article à l'associé.
 }
 ```
 
-Si `runnerName` est omis, la valeur déjà présente est conservée. S'il est présent : non vide, max 80.
+`runnerName` est optionnel, max 80. Omis, `null` ou vide, il prend le `name` du JWT : le ticket garde le nom de la personne qui l'a clôturé.
 
 **Réponse `200`** : ticket `status = COMPLETED`, `resolvedAt` renseigné.
 
@@ -682,7 +697,7 @@ Recherche insensible à la casse, limitée au magasin, dans cet ordre :
 1. `variantSku` exact → `matchedVariantId` = la variante trouvée ;
 2. sinon `sku` du produit exact → `matchedVariantId = null`.
 
-`variantSku` n'est unique que par produit : si plusieurs produits du magasin le partagent, la variante de plus petit `id` est retenue.
+Le schéma n'impose l'unicité de `variantSku` que par produit ; l'administration (§4.21) l'impose dans tout le magasin. Si d'anciennes données partagent un même `variantSku`, la variante de plus petit `id` est retenue.
 
 **Réponse `200`** : `product` a la même forme que dans §4.2, avec **toutes** ses variantes (y compris non demandables), triées par taille en ordre naturel puis `color`.
 
@@ -790,13 +805,13 @@ Enregistre l'abonnement Web Push d'un navigateur. Upsert par `endpoint`.
 | Champ | Type | Règles |
 | --- | --- | --- |
 | `storeId` | number | requis, magasin existant |
-| `role` | string | requis, `RUNNER` ou `ASSOCIATE` |
+| `role` | string | requis, `RUNNER` ou `ASSOCIATE` ; doit être le rôle du JWT, sauf pour un `MANAGER` (sinon `403 FORBIDDEN`) |
 | `subscriberName` | string | optionnel, max 80 ; espaces de bord retirés, vide → `null` |
 | `endpoint` | string | requis, non vide, max 512 ; URL HTTPS d'un fournisseur Web Push autorisé (FCM, Mozilla, Apple, Windows) ; espaces de bord retirés |
 | `keys.p256dh` | string | requis, non vide, max 255 |
 | `keys.auth` | string | requis, non vide, max 255 |
 
-**Réponse** : `201` à la création, `200` si l'`endpoint` existait déjà (tous les autres champs sont remplacés, l'`id` est conservé).
+**Réponse** : `201` à la création, `200` si l'`endpoint` existait déjà (tous les autres champs sont remplacés, l'`id` est conservé). Un navigateur déjà abonné dans un autre magasin est rattaché au nouveau.
 
 ```json
 {
@@ -823,7 +838,7 @@ Supprime un abonnement.
 }
 ```
 
-**Réponse `204`** sans corps, que l'abonnement ait existé ou non (idempotent).
+**Réponse `204`** sans corps, que l'abonnement ait existé ou non (idempotent). Un abonnement rattaché à un autre magasin n'est pas supprimé : `403 FORBIDDEN`.
 
 **Erreurs** : `400 VALIDATION_ERROR` (`endpoint` manquant ou vide).
 
@@ -875,6 +890,197 @@ Statistiques KDS du jour. La journée est la **journée UTC** courante, et le p�
 
 ---
 
+### 4.18 `GET /api/v1/stores`
+
+Public. Liste des magasins pour l'écran de connexion, triée par `code` croissant.
+
+**Réponse `200`**
+
+```json
+{
+  "items": [
+    { "id": 2, "code": "LAV-01", "name": "Carrefour Laval" },
+    { "id": 1, "code": "MTL-01", "name": "Carrefour Laval — Boutique Démo" }
+  ]
+}
+```
+
+---
+
+### 4.19 Connexion
+
+#### `POST /api/v1/auth/pin-login`
+
+Public. Le PIN identifie le membre : il est unique parmi les actifs du magasin.
+
+**Corps**
+
+```json
+{
+  "storeCode": "MTL-01",
+  "pin": "2222"
+}
+```
+
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `storeCode` | string | requis, non vide, max 32 ; espaces de bord retirés, converti en majuscules |
+| `pin` | string | requis, `^\d{4,6}$` |
+
+**Réponse `200`**
+
+```json
+{
+  "token": "eyJhbGciOiJIUzI1NiJ9…",
+  "expiresAt": "2026-12-26T14:20:00.000Z",
+  "staff": {
+    "id": 2,
+    "storeId": 1,
+    "storeCode": "MTL-01",
+    "storeName": "Carrefour Laval — Boutique Démo",
+    "name": "Alex",
+    "role": "RUNNER"
+  }
+}
+```
+
+**Limitation.** 10 échecs sur 5 minutes glissantes par couple (`storeCode`, adresse IP) → `429 RATE_LIMITED`, même avec le bon PIN. Une connexion réussie remet le compteur à zéro ; une requête `400` ou `429` ne compte pas. Les compteurs sont en mémoire : propres à chaque instance et perdus au redémarrage.
+
+L'adresse IP est celle de la connexion. Derrière un reverse proxy, définir `SERVER_FORWARD_HEADERS_STRATEGY=native`, sinon tous les clients partagent l'adresse du proxy.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `401 INVALID_CREDENTIALS` (réponse identique pour un magasin inconnu, un PIN erroné et un membre inactif), `429 RATE_LIMITED`.
+
+#### `GET /api/v1/auth/me`
+
+Tous les rôles. **Réponse `200`** : même objet que `staff` ci-dessus. `name` est celui du JWT : un renommage apparaît à la connexion suivante.
+
+---
+
+### 4.20 Équipe (`MANAGER`)
+
+Limité au magasin du JWT. Le PIN et son hash ne sont jamais renvoyés.
+
+#### `GET /api/v1/admin/staff`
+
+Membres actifs et inactifs, triés par nom sans tenir compte de la casse.
+
+**Réponse `200`**
+
+```json
+{
+  "storeId": 1,
+  "items": [
+    {
+      "id": 2,
+      "storeId": 1,
+      "name": "Alex",
+      "role": "RUNNER",
+      "isActive": true,
+      "createdAt": "2026-12-26T01:00:00.000Z",
+      "updatedAt": "2026-12-26T01:00:00.000Z"
+    }
+  ]
+}
+```
+
+#### `POST /api/v1/admin/staff`
+
+```json
+{
+  "name": "Lou",
+  "role": "RUNNER",
+  "pin": "4826"
+}
+```
+
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `name` | string | requis, non vide, max 80 ; espaces de bord retirés ; unique dans le magasin sans tenir compte de la casse, membres inactifs compris |
+| `role` | string | requis, `ASSOCIATE`, `RUNNER` ou `MANAGER` |
+| `pin` | string | requis, `^\d{4,6}$` ; unique parmi les membres actifs du magasin |
+
+**Réponse `201`** : objet membre (même forme qu'un élément de la liste).
+
+**Erreurs** : `400 VALIDATION_ERROR`, `409 STAFF_NAME_EXISTS`, `409 PIN_ALREADY_IN_USE`.
+
+#### `PATCH /api/v1/admin/staff/{staffId}`
+
+Corps : au moins un champ parmi `name`, `role`, `pin`, `isActive`, avec les mêmes règles. Un champ absent ou `null` est inchangé.
+
+- Désactiver ou rétrograder le dernier `MANAGER` actif → `409 LAST_MANAGER_REQUIRED`.
+- Le PIN d'un membre inactif peut être repris. Réactiver ce membre renvoie alors `409 PIN_ALREADY_IN_USE`, sauf si la même requête fournit un nouveau `pin`.
+- Désactiver un membre ou changer son rôle révoque ses jetons (§8.2).
+
+**Réponse `200`** : objet membre.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `403 FORBIDDEN` (membre d'un autre magasin), `404 STAFF_NOT_FOUND`, `409 STAFF_NAME_EXISTS`, `409 PIN_ALREADY_IN_USE`, `409 LAST_MANAGER_REQUIRED`.
+
+Les contrôles d'unicité et du dernier manager s'exécutent sous `SELECT … FOR UPDATE` de la ligne `stores`.
+
+---
+
+### 4.21 Catalogue (`MANAGER`)
+
+Limité au magasin du JWT. Les réponses reprennent les formes produit et variante de §4.2. Espaces de bord retirés partout ; les contrôles d'unicité ignorent la casse et s'exécutent sous le verrou de la ligne `stores`.
+
+| Champ produit | Règles |
+| --- | --- |
+| `sku` | requis, max 64, unique dans le magasin |
+| `name` | requis, max 180 |
+| `brand` | requis, max 120 |
+| `category` | requis, max 80 |
+| `imageUrl` | optionnel, max 512 |
+| `variants` | optionnel, création uniquement |
+
+| Champ variante | Règles |
+| --- | --- |
+| `variantSku` | requis, max 80, unique dans **tout le magasin** (un code scanné désigne une seule variante) |
+| `size`, `color` | requis, max 32 et 64 ; couple unique par produit |
+| `stockQuantity` | requis, entier `>= 0` |
+| `isAvailable` | optionnel ; omis → `stockQuantity > 0` (§4.4) |
+| `locationCode` | optionnel, max 32 |
+
+Sur les `PATCH`, tous les champs sont optionnels mais au moins un est requis. Un champ absent ou `null` est inchangé ; une chaîne vide efface `imageUrl` ou `locationCode`.
+
+#### `POST /api/v1/admin/products`
+
+```json
+{
+  "sku": "AD-SAMBA-OG",
+  "name": "Samba OG",
+  "brand": "Adidas",
+  "category": "chaussures",
+  "imageUrl": "https://cdn.example/samba.jpg",
+  "variants": [
+    { "variantSku": "AD-SAMBA-OG-8-BLK", "size": "8", "color": "Noir", "stockQuantity": 2, "locationCode": "A-22" }
+  ]
+}
+```
+
+**Réponse `201`** : objet produit avec ses variantes. Tout ou rien : un conflit sur une variante annule la création. Aucun événement WebSocket.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `409 PRODUCT_SKU_EXISTS`, `409 VARIANT_CONFLICT` (dans la requête ou en base).
+
+#### `PATCH /api/v1/admin/products/{productId}`
+
+Champs `sku`, `name`, `brand`, `category`, `imageUrl`. **Réponse `200`** : objet produit. Aucun événement WebSocket.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `403 FORBIDDEN`, `404 PRODUCT_NOT_FOUND`, `409 PRODUCT_SKU_EXISTS`.
+
+#### `POST /api/v1/admin/products/{productId}/variants`
+
+**Réponse `201`** : objet variante. Événement `INVENTORY_UPDATED`.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `403 FORBIDDEN`, `404 PRODUCT_NOT_FOUND`, `409 VARIANT_CONFLICT`.
+
+#### `PATCH /api/v1/admin/variants/{variantId}`
+
+Mêmes champs. `stockQuantity` sans `isAvailable` recalcule la disponibilité (§4.4) ; sans `stockQuantity`, elle est conservée. **Réponse `200`** : objet variante. Événement `INVENTORY_UPDATED`.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `403 FORBIDDEN`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_CONFLICT`.
+
+---
+
 ## 5. Contrat WebSocket STOMP
 
 ### 5.1 Connexion
@@ -885,10 +1091,21 @@ Statistiques KDS du jour. La journée est la **journée UTC** courante, et le p�
 | Protocole | STOMP 1.2 |
 | Heartbeat | obligatoire 10s / 10s (détection de perte réseau en magasin) |
 
-Le client s'abonne après `CONNECT` :
+Le handshake HTTP est public. La trame `CONNECT` doit porter l'en-tête STOMP natif `Authorization: Bearer <token>`.
+
+Le client s'abonne ensuite, uniquement aux deux topics du magasin de son JWT, quel que soit son rôle :
 
 - `/topic/stores/{storeId}/tickets`
 - `/topic/stores/{storeId}/inventory`
+
+Toute autre destination est refusée, jokers compris (`/topic/stores/*/tickets`). Un refus produit une trame `ERROR`, puis la fermeture de la connexion. L'en-tête `message` porte le code et le corps est au format §1 :
+
+| Cas | `message` |
+| --- | --- |
+| `CONNECT` sans JWT valide, ou trame envoyée avant `CONNECT` | `UNAUTHORIZED` |
+| `SUBSCRIBE` vers un autre magasin ou une autre destination | `FORBIDDEN` |
+
+Le jeton est vérifié au `CONNECT` : une session déjà ouverte n'est pas coupée à son expiration ni à la désactivation du membre.
 
 Aucun message client → serveur n'est requis en v1 (les actions passent par REST). Le serveur pousse uniquement.
 
@@ -963,6 +1180,7 @@ Les clients KDS et Associé appliquent le payload en upsert local (`id` du ticke
 | `type` | Déclencheur | `payload` |
 | --- | --- | --- |
 | `INVENTORY_UPDATED` | `PATCH /variants/{id}/stock` | objet variante |
+| `INVENTORY_UPDATED` | `POST /admin/products/{id}/variants`, `PATCH /admin/variants/{id}` | objet variante |
 | `INVENTORY_UPDATED` | `POST .../out-of-stock` (effet de bord) | objet variante (`stockQuantity = 0`, `isAvailable = false`) |
 
 ```json
@@ -1065,3 +1283,60 @@ Message reçu par le service worker :
   "tag": "ticket-17"
 }
 ```
+
+---
+
+## 8. Authentification et autorisations
+
+### 8.1 Jeton
+
+JWT signé en HS256, obtenu par §4.19 et envoyé dans `Authorization: Bearer <token>`.
+
+| Claim | Contenu |
+| --- | --- |
+| `sub` | Identifiant du membre (chaîne) |
+| `storeId`, `storeCode` | Magasin du membre |
+| `name` | Nom affiché, valeur par défaut de `associateName` et `runnerName` |
+| `role` | `ASSOCIATE`, `RUNNER` ou `MANAGER` |
+| `iat`, `exp` | Émission et expiration, en secondes |
+
+| Variable d'environnement | Défaut | Description |
+| --- | --- | --- |
+| `JWT_SECRET` | secret de développement | 32 octets minimum, sinon l'application ne démarre pas. Absent ou égal au défaut : avertissement au démarrage. **À définir en production** : le défaut est public. |
+| `JWT_EXPIRATION_HOURS` | `12` | Durée de vie, en heures entières (`>= 1`) |
+
+### 8.2 Validité et révocation
+
+`401 UNAUTHORIZED` si le jeton est absent, mal formé, mal signé ou expiré. À chaque requête, le serveur vérifie aussi que le membre est toujours actif, avec le même rôle : une désactivation ou un changement de rôle prend effet immédiatement et impose une reconnexion. Changer un PIN ou un nom ne révoque pas les jetons déjà émis.
+
+### 8.3 Cloisonnement par magasin
+
+Le magasin visé doit être celui du JWT, y compris pour un `MANAGER`.
+
+| Magasin visé par | Autre magasin | Inexistant |
+| --- | --- | --- |
+| `storeId` (query, chemin ou corps) | `403 FORBIDDEN` | `404 STORE_NOT_FOUND` |
+| Produit, variante, ticket ou membre désigné dans le chemin | `403 FORBIDDEN` | `404` de l'entité |
+| Abonnement push à supprimer | `403 FORBIDDEN` | `204` |
+| `requestedVariantId`, `alternativeVariantId`, `excludeVariantId` | `404 VARIANT_NOT_FOUND` (§2.1) | `404 VARIANT_NOT_FOUND` |
+
+### 8.4 Rôles
+
+| Endpoint | `ASSOCIATE` | `RUNNER` | `MANAGER` |
+| --- | :-: | :-: | :-: |
+| `GET /auth/me` | ✓ | ✓ | ✓ |
+| `GET /products` | ✓ | ✓ | ✓ |
+| `GET /products/lookup` | ✓ | — | ✓ |
+| `GET /products/{id}/alternatives` | — | ✓ | ✓ |
+| `PATCH /variants/{id}/stock` | — | ✓ | ✓ |
+| `GET /tickets` | ✓ | ✓ | ✓ |
+| `POST /tickets` | ✓ | — | ✓ |
+| `POST /tickets/{id}/cancel`, `/alternative-response` | ✓ | — | ✓ |
+| `POST /tickets/{id}/found`, `/out-of-stock`, `/propose-alternative`, `/complete` | — | ✓ | ✓ |
+| `GET /push/vapid-public-key` | ✓ | ✓ | ✓ |
+| `POST /push/subscribe` | `role = ASSOCIATE` | `role = RUNNER` | ✓ |
+| `DELETE /push/subscribe` | ✓ | ✓ | ✓ |
+| `GET /stores/{storeId}/stats/today` | ✓ | ✓ | ✓ |
+| `/admin/**` | — | — | ✓ |
+
+Publics : `GET /health`, `GET /stores`, `POST /auth/pin-login` et le handshake `/ws`.

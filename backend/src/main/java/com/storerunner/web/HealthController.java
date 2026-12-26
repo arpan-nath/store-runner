@@ -1,5 +1,6 @@
 package com.storerunner.web;
 
+import com.storerunner.auth.PublicEndpoint;
 import java.time.Clock;
 import java.time.Instant;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -17,6 +18,7 @@ public class HealthController {
     }
 
     @GetMapping("/api/v1/health")
+    @PublicEndpoint
     HealthResponse health() {
         return new HealthResponse("UP", clock.instant());
     }

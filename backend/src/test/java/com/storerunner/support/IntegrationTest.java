@@ -1,13 +1,18 @@
 package com.storerunner.support;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.storerunner.auth.AuthenticatedStaff;
+import com.storerunner.auth.JwtService;
+import com.storerunner.domain.StaffRole;
 import com.storerunner.domain.TicketStatus;
 import com.storerunner.realtime.StoreEventPublisher;
 import com.storerunner.service.TicketNumberAllocator;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,12 +20,16 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.springframework.test.web.servlet.setup.DefaultMockMvcBuilder;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -28,6 +37,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Contexte unique partagé par tous les tests d'intégration. Aucun test n'est transactionnel :
  * les commits (et donc les événements post-commit) sont réels. L'isolation vient de magasins
  * créés à neuf pour chaque test.
+ *
+ * <p>{@link #mvc} envoie par défaut le JWT d'un MANAGER du magasin du test ; {@link #as} le remplace
+ * pour une requête, {@link #anonymous} n'en envoie aucun.
  */
 @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
@@ -35,7 +47,17 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Import(EventRecorder.class)
 public abstract class IntegrationTest {
 
-    @Autowired protected MockMvc mvc;
+    /** Nom porté par le jeton par défaut : distinct des noms envoyés dans les corps de requête. */
+    protected static final String MANAGER_NAME = "Morgan";
+
+    // Coût 4 : seul le coût change par rapport aux vrais hashes, les tests restent rapides.
+    private static final BCryptPasswordEncoder FAST_BCRYPT = new BCryptPasswordEncoder(4);
+    private static final String UNUSED_PIN_HASH = FAST_BCRYPT.encode("987654");
+
+    @Autowired protected MockMvc anonymous;
+    protected MockMvc mvc;
+    @Autowired private DefaultMockMvcBuilder mvcBuilder;
+    @Autowired protected JwtService jwt;
     @Autowired protected ObjectMapper mapper;
     @Autowired protected JdbcTemplate jdbc;
     @Autowired protected EventRecorder events;
@@ -59,7 +81,43 @@ public abstract class IntegrationTest {
         productId = newProduct(storeId, "Air Max 90", "Nike", "chaussures");
         requested = newVariant(productId, "8", "Noir", 2, true);
         alternative = newVariant(productId, "8.5", "Noir", 3, true);
+        mvc = mvcBuilder.defaultRequest(get("/").header(
+                HttpHeaders.AUTHORIZATION, "Bearer " + token(storeId, StaffRole.MANAGER, MANAGER_NAME))).build();
         events.clear();
+    }
+
+    // --- authentification ---
+
+    /** JWT valide d'un nouveau membre actif du magasin. */
+    protected String token(long store, StaffRole role, String name) {
+        long staffId = insertStaff(store, name, role, UNUSED_PIN_HASH, true);
+        return jwt.issue(new AuthenticatedStaff(staffId, store, codeOf(store), name, role)).token();
+    }
+
+    protected String token(long store, StaffRole role) {
+        return token(store, role, role.name().toLowerCase(Locale.ROOT) + "-" + unique().substring(0, 8));
+    }
+
+    protected static RequestPostProcessor as(String token) {
+        return request -> {
+            request.removeHeader(HttpHeaders.AUTHORIZATION);
+            request.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token);
+            return request;
+        };
+    }
+
+    protected long newStaff(long store, String name, StaffRole role, String pin, boolean active) {
+        return insertStaff(store, name, role, FAST_BCRYPT.encode(pin), active);
+    }
+
+    private long insertStaff(long store, String name, StaffRole role, String pinHash, boolean active) {
+        jdbc.update("INSERT INTO staff_members (store_id, name, role, pin_hash, is_active) VALUES (?, ?, ?, ?, ?)",
+                store, name, role.name(), pinHash, active);
+        return id("SELECT id FROM staff_members WHERE store_id = ? AND name = ?", store, name);
+    }
+
+    protected String codeOf(long store) {
+        return jdbc.queryForObject("SELECT code FROM stores WHERE id = ?", String.class, store);
     }
 
     public record Reply(int status, JsonNode body) {
@@ -69,7 +127,11 @@ public abstract class IntegrationTest {
     }
 
     protected Reply postJson(String path, String json) throws Exception {
-        var request = post("/api/v1" + path);
+        return postJson(path, json, request -> request);
+    }
+
+    protected Reply postJson(String path, String json, RequestPostProcessor auth) throws Exception {
+        var request = post("/api/v1" + path).with(auth);
         if (json != null) {
             request.contentType(MediaType.APPLICATION_JSON).content(json);
         }
@@ -82,9 +144,13 @@ public abstract class IntegrationTest {
     }
 
     protected Reply createTicket(long store, long variant) throws Exception {
+        return createTicket(store, variant, request -> request);
+    }
+
+    protected Reply createTicket(long store, long variant, RequestPostProcessor auth) throws Exception {
         return postJson("/tickets", """
                 {"storeId":%d,"requestedVariantId":%d,"associateName":"Camille","zoneLabel":"Femme"}"""
-                .formatted(store, variant));
+                .formatted(store, variant), auth);
     }
 
     protected static String runner(String name) {
@@ -100,7 +166,7 @@ public abstract class IntegrationTest {
     }
 
     protected long newStore() {
-        String code = unique();
+        String code = unique().toUpperCase(Locale.ROOT);
         jdbc.update("INSERT INTO stores (code, name) VALUES (?, 'Magasin test')", code);
         return id("SELECT id FROM stores WHERE code = ?", code);
     }
@@ -160,7 +226,7 @@ public abstract class IntegrationTest {
         return jdbc.queryForObject(sql, Long.class, args);
     }
 
-    private static String unique() {
+    protected static String unique() {
         return UUID.randomUUID().toString().replace("-", "");
     }
 }
