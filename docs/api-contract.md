@@ -1079,6 +1079,87 @@ Mêmes champs. `stockQuantity` sans `isAvailable` recalcule la disponibilité (�
 
 **Erreurs** : `400 VALIDATION_ERROR`, `403 FORBIDDEN`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_CONFLICT`.
 
+#### `POST /api/v1/admin/inventory/import`
+
+Import d'inventaire en masse. Le client lit le CSV et envoie ses lignes en JSON. Tout se passe dans le magasin du JWT : un `variantSku` d'un autre magasin est inconnu ici.
+
+```json
+{
+  "mode": "UPSERT",
+  "dryRun": false,
+  "items": [
+    {
+      "sku": "MK-JETSET-01",
+      "name": "Jet Set Travel Tote",
+      "brand": "Michael Kors",
+      "category": "Sacs",
+      "variantSku": "MK-JETSET-01-BLK-OS",
+      "size": "OS",
+      "color": "Noir",
+      "stockQuantity": 12,
+      "locationCode": "B2-04",
+      "imageUrl": null
+    }
+  ]
+}
+```
+
+| Champ | Règles |
+| --- | --- |
+| `mode` | `UPSERT` (défaut) ou `STOCK_ONLY` |
+| `dryRun` | défaut `false` ; `true` : évalue l'import sans rien écrire |
+| `items` | requis, 1 à 2000 lignes |
+
+| Champ d'une ligne | Règles |
+| --- | --- |
+| `variantSku` | requis, max 80, une seule fois dans la requête |
+| `stockQuantity` | requis, entier `>= 0` |
+| `sku`, `name`, `size`, `color` | requis pour créer une variante, max 64, 180, 32 et 64 ; ignorés sinon |
+| `brand`, `category` | optionnels, max 120 et 80 ; défauts `Générique` et `Général` à la création du produit |
+| `locationCode`, `imageUrl` | optionnels, max 32 et 512 |
+
+Un texte vide équivaut à un champ absent. Les comparaisons ignorent la casse et les accents, comme la collation de la base.
+
+| `variantSku` | `UPSERT` | `STOCK_ONLY` |
+| --- | --- | --- |
+| Connu dans le magasin | mise à jour (`variantsUpdated`) | mise à jour (`variantsUpdated`) |
+| Inconnu | création (`variantsCreated`) | ligne ignorée (`skipped`) |
+
+- Mise à jour : `stockQuantity`, `isAvailable = stockQuantity > 0`, et `locationCode` seulement s'il est fourni. Les autres champs de la ligne sont ignorés.
+- Création : la variante rejoint le produit de même `sku`, qui n'est pas modifié. S'il n'existe pas, il est créé une seule fois, à partir de la première ligne qui le cite (`productsCreated`).
+
+**Réponse `200`**, y compris quand des lignes sont en erreur :
+
+```json
+{
+  "applied": false,
+  "dryRun": false,
+  "mode": "UPSERT",
+  "totalRows": 120,
+  "productsCreated": 15,
+  "variantsCreated": 42,
+  "variantsUpdated": 77,
+  "skipped": 0,
+  "errors": [
+    { "row": 8, "variantSku": "BAD-SKU", "code": "VALIDATION_ERROR", "message": "stockQuantity : requis" }
+  ]
+}
+```
+
+Tout ou rien : l'import n'est écrit (`applied = true`) que si `dryRun` vaut `false` et que `errors` est vide. Sinon, rien n'est modifié et aucun événement n'est émis. Avec `dryRun` et sans erreur, les compteurs sont ceux qu'aurait l'import appliqué ; avec des erreurs, ils ne couvrent que les lignes valides.
+
+`errors` contient toutes les erreurs, dans l'ordre des lignes, `[]` s'il n'y en a pas. `row` commence à 1 ; `variantSku` vaut `null` s'il manque.
+
+| `code` d'une ligne | Quand |
+| --- | --- |
+| `VALIDATION_ERROR` | Champ requis absent, trop long, ou `stockQuantity < 0` ; `message` cite tous les champs fautifs de la ligne |
+| `DUPLICATE_VARIANT_SKU` | `variantSku` déjà présent sur une ligne précédente ; peut s'ajouter à `VALIDATION_ERROR` sur la même ligne |
+| `VARIANT_CONFLICT` | Couple (`size`, `color`) déjà pris sur le produit, en base ou par une ligne précédente |
+
+Import appliqué : un événement `INVENTORY_UPDATED` par variante créée ou mise à jour (§5.4).
+
+**Erreurs** : `400 VALIDATION_ERROR` (corps absent, `items` vide ou de plus de 2000 lignes, `mode` inconnu, type JSON incorrect sur une ligne), `401 UNAUTHORIZED`, `403 FORBIDDEN`. Exceptionnellement, `409 PRODUCT_SKU_EXISTS` ou `409 VARIANT_CONFLICT` si seule la base détecte un doublon (« ß » et « ss ») : rien n'est écrit.
+
 ---
 
 ## 5. Contrat WebSocket STOMP
@@ -1181,6 +1262,7 @@ Les clients KDS et Associé appliquent le payload en upsert local (`id` du ticke
 | --- | --- | --- |
 | `INVENTORY_UPDATED` | `PATCH /variants/{id}/stock` | objet variante |
 | `INVENTORY_UPDATED` | `POST /admin/products/{id}/variants`, `PATCH /admin/variants/{id}` | objet variante |
+| `INVENTORY_UPDATED` | `POST /admin/inventory/import` appliqué : un événement par variante créée ou mise à jour, dans l'ordre des lignes | objet variante |
 | `INVENTORY_UPDATED` | `POST .../out-of-stock` (effet de bord) | objet variante (`stockQuantity = 0`, `isAvailable = false`) |
 
 ```json
@@ -1337,6 +1419,6 @@ Le magasin visé doit être celui du JWT, y compris pour un `MANAGER`.
 | `POST /push/subscribe` | `role = ASSOCIATE` | `role = RUNNER` | ✓ |
 | `DELETE /push/subscribe` | ✓ | ✓ | ✓ |
 | `GET /stores/{storeId}/stats/today` | ✓ | ✓ | ✓ |
-| `/admin/**` | — | — | ✓ |
+| `/admin/**` (équipe, catalogue, import d'inventaire) | — | — | ✓ |
 
 Publics : `GET /health`, `GET /stores`, `POST /auth/pin-login` et le handshake `/ws`.

@@ -20,6 +20,8 @@ public interface ProductVariantRepository extends JpaRepository<ProductVariant, 
 
     List<ProductVariant> findByProductIdIn(Collection<Long> productIds);
 
+    List<ProductVariant> findByProduct_StoreIdOrderByIdAsc(long storeId);
+
     /** variant_sku n'est unique que par produit : à doublon dans le magasin, la plus ancienne l'emporte. */
     Optional<ProductVariant> findFirstByProduct_StoreIdAndVariantSkuIgnoreCaseOrderByIdAsc(
             long storeId, String variantSku);

@@ -19,6 +19,8 @@ public interface ProductRepository extends JpaRepository<Product, Long> {
             order by p.name, p.id""")
     List<Product> search(long storeId, String pattern, String category);
 
+    List<Product> findByStoreIdOrderByIdAsc(long storeId);
+
     boolean existsByStoreIdAndSkuIgnoreCaseAndIdNot(long storeId, String sku, long excludedId);
 
     Optional<Product> findFirstByStoreIdAndSkuIgnoreCaseOrderByIdAsc(long storeId, String sku);

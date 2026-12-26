@@ -2,8 +2,11 @@ package com.storerunner.web;
 
 import com.storerunner.auth.AuthenticatedStaff;
 import com.storerunner.service.CatalogAdminService;
+import com.storerunner.service.InventoryImportService;
 import com.storerunner.web.dto.CreateProductRequest;
 import com.storerunner.web.dto.CreateVariantRequest;
+import com.storerunner.web.dto.InventoryImportRequest;
+import com.storerunner.web.dto.InventoryImportResponse;
 import com.storerunner.web.dto.ProductResponse;
 import com.storerunner.web.dto.UpdateProductRequest;
 import com.storerunner.web.dto.UpdateVariantRequest;
@@ -24,9 +27,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class AdminCatalogController {
 
     private final CatalogAdminService catalog;
+    private final InventoryImportService inventory;
 
-    public AdminCatalogController(CatalogAdminService catalog) {
+    public AdminCatalogController(CatalogAdminService catalog, InventoryImportService inventory) {
         this.catalog = catalog;
+        this.inventory = inventory;
     }
 
     @PostMapping("/products")
@@ -52,5 +57,12 @@ public class AdminCatalogController {
     VariantResponse updateVariant(AuthenticatedStaff manager, @PathVariable long variantId,
             @Valid @RequestBody UpdateVariantRequest request) {
         return catalog.updateVariant(manager, variantId, request);
+    }
+
+    /** {@code 200} même si des lignes sont en erreur : {@code applied} dit si l'import a été écrit. */
+    @PostMapping("/inventory/import")
+    InventoryImportResponse importInventory(AuthenticatedStaff manager,
+            @Valid @RequestBody InventoryImportRequest request) {
+        return inventory.importInventory(manager.storeId(), request);
     }
 }
