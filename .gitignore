@@ -1,8 +1,9 @@
 # --- Java / Maven ---
 backend/target/
-backend/.mvn/wrapper/maven-wrapper.jar
 *.class
 *.jar
+!**/maven-wrapper.jar
+!**/.mvn/wrapper/maven-wrapper.jar
 *.war
 *.ear
 *.nar

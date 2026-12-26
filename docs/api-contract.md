@@ -22,6 +22,7 @@ Contrat partagé Backend / Frontend. Les noms de champs JSON sont en **camelCase
 | `product_id` | `productId` |
 
 Horodatages : ISO-8601 UTC (`2026-12-26T02:20:00.000Z`).  
+Les colonnes `DATETIME(3)` sont stockées en UTC. La session MySQL et l'application utilisent `time_zone = '+00:00'`.  
 Base REST : `/api/v1`.  
 WebSocket STOMP : `/ws`.
 
@@ -81,6 +82,12 @@ Ce contrôle s'applique à :
 - `POST /api/v1/tickets/{ticketId}/propose-alternative` sur `alternativeVariantId`
 - `POST /api/v1/tickets/{ticketId}/alternative-response` avec `accepted = true` (recontrôle au moment de l'acceptation)
 
+La création **ne réserve pas** et **ne décrémente pas** le stock. Plusieurs tickets `PENDING` peuvent donc coexister sur la même variante tant qu'elle reste demandable.
+
+**Verrouillage.** La lecture de la variante, le garde-fou et l'écriture (insert ticket, proposition, acceptation, `/out-of-stock`, `PATCH` stock) s'exécutent dans **la même transaction**. La variante est lue avec `SELECT … FOR UPDATE` afin qu'une création concurrente d'un `/out-of-stock` ne puisse pas passer après la mise à 0.
+
+**Appartenance magasin.** `requestedVariantId` (et `alternativeVariantId` s'il est présent) doit appartenir au `storeId` du ticket. Cette règle est applicative : le schéma n'a pas de FK composite `tickets.store_id` → variante. Un écart renvoie `404 VARIANT_NOT_FOUND`. À couvrir par un test Backend.
+
 ### 2.2 Effet de bord atomique de `/out-of-stock`
 
 `POST /api/v1/tickets/{ticketId}/out-of-stock` s'exécute dans **une seule transaction** :
@@ -99,13 +106,17 @@ Variante mise à zéro :
 
 Si la transaction échoue, aucun des deux enregistrements n'est modifié. Les demandes suivantes sur cette variante sont bloquées par le garde-fou §2.1.
 
+**Tickets frères.** Les autres tickets encore actifs sur la même variante **restent ouverts**. `/out-of-stock` ne les clôt pas automatiquement. Chaque ticket reste une demande distincte : le runner le traite ensuite (`/found` si l'article est finalement là, `/propose-alternative`, ou `/out-of-stock`). L'événement `INVENTORY_UPDATED` prévient les clients que la variante n'est plus demandable. Un second `/out-of-stock` sur un ticket frère reste autorisé : la variante est déjà à 0 / indisponible, l'écriture stock est idempotente.
+
 ### 2.3 Zéro texte libre
 
-`associateName`, `zoneLabel` et `runnerName` proviennent de listes prédéfinies côté client (badges / zones du magasin). L'API exige des chaînes non vides, sans imposer le catalogue.
+`associateName`, `zoneLabel` et `runnerName` proviennent de listes prédéfinies côté client (badges / zones du magasin). L'API exige des chaînes non vides, max 80 caractères (`VARCHAR(80)`), sans imposer le catalogue.
 
 ### 2.4 Numérotation KDS
 
 `ticketNumber` est un entier monotone **par magasin**, attribué à la création. Affichage KDS : `#001`, `#002`, …
+
+Attribution concurrente : dans la transaction de création, verrouiller la ligne `stores` (`SELECT id FROM stores WHERE id = :storeId FOR UPDATE`), lire `MAX(ticket_number)` du magasin, insérer `MAX + 1` (ou `1` si aucun ticket). En cas de violation résiduelle de `uk_tickets_store_number`, réessayer l'allocation. Un `MAX + 1` sans verrou est interdit.
 
 ### 2.5 Filtre `status=ACTIVE`
 
@@ -147,6 +158,8 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
 
 `CANCELLED` est réservé (aucun endpoint public en v1). Un ticket `CANCELLED` est terminal.
 
+**Limite v1.** Sans endpoint d'annulation, un ticket abandonné (`PENDING`, `FOUND`, proposition en cours) reste `ACTIVE` jusqu'à une action Runner / Associé prévue par cette machine.
+
 ### 3.1 Transitions autorisées
 
 | Action | Depuis | Vers | Effets |
@@ -166,21 +179,52 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
 
 ### 3.2 Transitions interdites (extrait)
 
-Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal).
+Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal), **sauf** le retry idempotent de la même action décrit en §3.3.
 
 | Depuis | Action | Résultat |
 | --- | --- | --- |
 | `PENDING` | `/complete` | `INVALID_TICKET_TRANSITION` |
 | `PENDING` | `/alternative-response` | `INVALID_TICKET_TRANSITION` |
-| `FOUND` | `/found`, `/out-of-stock`, `/propose-alternative`, `/alternative-response` | `INVALID_TICKET_TRANSITION` |
-| `ALTERNATIVE_PROPOSED` | `/found`, `/out-of-stock`, `/propose-alternative`, `/complete` | `INVALID_TICKET_TRANSITION` |
+| `FOUND` | `/found` | retry idempotent §3.3 → `200` |
+| `FOUND` | `/out-of-stock`, `/propose-alternative`, `/alternative-response` | `INVALID_TICKET_TRANSITION` |
+| `ALTERNATIVE_PROPOSED` | `/propose-alternative` (même `alternativeVariantId`) | retry idempotent §3.3 → `200` |
+| `ALTERNATIVE_PROPOSED` | `/found`, `/out-of-stock`, `/complete`, autre `alternativeVariantId` | `INVALID_TICKET_TRANSITION` |
 | `ALTERNATIVE_ACCEPTED` | `/propose-alternative`, `/alternative-response`, `/complete` | `INVALID_TICKET_TRANSITION` |
 | `ALTERNATIVE_DECLINED` | `/alternative-response`, `/complete` | `INVALID_TICKET_TRANSITION` |
-| `OUT_OF_STOCK` | toute action | `TICKET_ALREADY_RESOLVED` |
-| `COMPLETED` | toute action | `TICKET_ALREADY_RESOLVED` |
+| `ALTERNATIVE_ACCEPTED` | `/alternative-response` `{ "accepted": true }` | retry idempotent §3.3 → `200` |
+| `ALTERNATIVE_DECLINED` | `/alternative-response` `{ "accepted": false }` | retry idempotent §3.3 → `200` |
+| `OUT_OF_STOCK` | `/out-of-stock` | retry idempotent §3.3 → `200` |
+| `OUT_OF_STOCK` | autre action | `TICKET_ALREADY_RESOLVED` |
+| `COMPLETED` | `/complete` | retry idempotent §3.3 → `200` |
+| `COMPLETED` | autre action | `TICKET_ALREADY_RESOLVED` |
 | `CANCELLED` | toute action | `TICKET_ALREADY_RESOLVED` |
 
 `/complete` n'est autorisé que depuis `FOUND` : le runner doit d'abord confirmer « J'ai l'item ».
+
+Le diagramme §3 résume le flux nominal depuis `PENDING`. Les transitions depuis `ALTERNATIVE_ACCEPTED` et `ALTERNATIVE_DECLINED` (`/found`, `/out-of-stock`, nouvelle proposition) sont celles du tableau §3.1.
+
+### 3.3 Concurrence entre runners
+
+Deux actions simultanées sur le même ticket (ex. `/found` contre `/out-of-stock`, ou double `/found`) se départagent ainsi :
+
+1. Lire le ticket, vérifier la transition §3.1.
+2. Écrire avec une mise à jour conditionnelle :  
+   `UPDATE tickets SET status = :cible, … WHERE id = :id AND status = :statutLu`.
+3. Si `0` ligne est mise à jour, un autre acteur a gagné la course. Relire le ticket :
+   - s'il est déjà dans l'état cible de **la même action**, répondre `200` avec l'état courant (retry idempotent, pas de second effet de bord, pas de second événement WebSocket) ;
+   - sinon répondre `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si l'état relu est terminal).
+
+Pas de colonne `version` en v1 : le statut lu fait office de jeton de concurrence. Un test Backend de concurrence (`/found` vs `/out-of-stock` sur le même ticket) est obligatoire.
+
+Retry identique après timeout réseau :
+
+| Action rejouée | Ticket déjà dans l'état cible | Réponse |
+| --- | --- | --- |
+| `/found` | `FOUND` | `200` ticket courant |
+| `/out-of-stock` | `OUT_OF_STOCK` | `200` ticket + variante (stock déjà à 0) |
+| `/propose-alternative` | `ALTERNATIVE_PROPOSED` avec le même `alternativeVariantId` | `200` ticket courant |
+| `/alternative-response` | `ALTERNATIVE_ACCEPTED` ou `ALTERNATIVE_DECLINED` selon `accepted` | `200` ticket courant |
+| `/complete` | `COMPLETED` | `200` ticket courant |
 
 ---
 
@@ -261,16 +305,18 @@ Sélecteur rapide Runner : autres tailles / couleurs **en stock** du même produ
 
 **Query**
 
-| Param | Type | Description |
-| --- | --- | --- |
-| `excludeVariantId` | number | Variante à exclure (en général `requestedVariantId`) |
+| Param | Type | Défaut | Description |
+| --- | --- | --- | --- |
+| `excludeVariantId` | number | requis | Variante à exclure (en général `requestedVariantId`) |
+
+Si `excludeVariantId` est omis → `400 VALIDATION_ERROR`.
 
 **Règles de sélection**
 
 - Même `productId`
 - `id != excludeVariantId`
 - `stockQuantity > 0 AND isAvailable = true`
-- Tri : `size` puis `color`
+- Tri : taille en ordre naturel (numérique si la valeur est un nombre, ex. `7.5` < `8` < `8.5` < `10`), puis `color`. Un tri lexicographique SQL brut (`"10"` avant `"8"`) est interdit.
 
 **Réponse `200`**
 
@@ -432,6 +478,8 @@ Création d'un ticket Associé (1 à 3 taps : produit → variante → envoi).
 
 **Garde-fou** : si la variante a `stockQuantity <= 0` ou `isAvailable = false` → **`409 VARIANT_OUT_OF_STOCK`**. Aucun ticket n'est créé.
 
+Création transactionnelle : verrou `stores` (§2.4), `SELECT … FOR UPDATE` sur la variante (§2.1), contrôle d'appartenance au `storeId`, puis insert. La variante doit appartenir au magasin ; sinon `404 VARIANT_NOT_FOUND`.
+
 Après succès : événement WebSocket ticket `TICKET_CREATED`.
 
 **Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`.
@@ -450,13 +498,19 @@ Action Runner : « J'ai l'item ».
 }
 ```
 
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `runnerName` | string | requis, non vide, max 80 |
+
 **Réponse `200`** : ticket `status = FOUND`.
 
 Transitions : `PENDING` \| `ALTERNATIVE_ACCEPTED` \| `ALTERNATIVE_DECLINED` → `FOUND`.
 
-Événement : `TICKET_UPDATED`.
+Écriture conditionnelle et retry idempotent : §3.3.
 
-**Erreurs** : `400`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
+Événement : `TICKET_UPDATED` (omis si retry idempotent sans changement).
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
 
 ---
 
@@ -471,6 +525,10 @@ Action Runner : « Je n'ai pas l'item ». Effet de bord atomique §2.2.
   "runnerName": "Alex"
 }
 ```
+
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `runnerName` | string | requis, non vide, max 80 |
 
 **Réponse `200`**
 
@@ -504,9 +562,11 @@ Action Runner : « Je n'ai pas l'item ». Effet de bord atomique §2.2.
 }
 ```
 
-Événements : `TICKET_UPDATED` **et** `INVENTORY_UPDATED`.
+Écriture conditionnelle, verrou variante, tickets frères et retry idempotent : §2.1, §2.2, §3.3.
 
-**Erreurs** : `400`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
+Événements : `TICKET_UPDATED` **et** `INVENTORY_UPDATED` (omis si retry idempotent sans changement).
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
 
 ---
 
@@ -523,6 +583,11 @@ Action Runner : « Proposer une alternative ».
 }
 ```
 
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `runnerName` | string | requis, non vide, max 80 |
+| `alternativeVariantId` | number | requis |
+
 Règles sur `alternativeVariantId` :
 
 - Existe, même produit que `requestedVariantId`, même magasin
@@ -536,7 +601,9 @@ Transitions : `PENDING` \| `ALTERNATIVE_DECLINED` → `ALTERNATIVE_PROPOSED`.
 
 Événement : `TICKET_UPDATED`. L'écran Associé affiche la proposition (accepter / refuser en 1 tap).
 
-**Erreurs** : `400`, `404 TICKET_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 ALTERNATIVE_INVALID`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
+Retry idempotent si le ticket est déjà `ALTERNATIVE_PROPOSED` avec le même `alternativeVariantId` : §3.3.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 ALTERNATIVE_INVALID`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
 
 ---
 
@@ -561,11 +628,11 @@ Si `accepted = true`, recontrôle du garde-fou sur `alternativeVariantId`. Si l'
 
 **Réponse `200`** : ticket mis à jour.
 
-Uniquement depuis `ALTERNATIVE_PROPOSED`.
+Uniquement depuis `ALTERNATIVE_PROPOSED`. Retry idempotent si le ticket est déjà dans l'état correspondant à `accepted` : §3.3.
 
-Événement : `TICKET_UPDATED`.
+Événement : `TICKET_UPDATED` (omis si retry idempotent sans changement).
 
-**Erreurs** : `400`, `404 TICKET_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
 
 ---
 
@@ -581,15 +648,15 @@ Clôture après remise de l'article à l'associé.
 }
 ```
 
-Si `runnerName` est omis, la valeur déjà présente est conservée.
+Si `runnerName` est omis, la valeur déjà présente est conservée. S'il est présent : non vide, max 80.
 
 **Réponse `200`** : ticket `status = COMPLETED`, `resolvedAt` renseigné.
 
-Uniquement depuis `FOUND`.
+Uniquement depuis `FOUND`. Retry idempotent si le ticket est déjà `COMPLETED` : §3.3.
 
-Événement : `TICKET_UPDATED`.
+Événement : `TICKET_UPDATED` (omis si retry idempotent sans changement).
 
-**Erreurs** : `400`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `409 INVALID_TICKET_TRANSITION`, `409 TICKET_ALREADY_RESOLVED`.
 
 ---
 
@@ -601,7 +668,7 @@ Uniquement depuis `FOUND`.
 | --- | --- |
 | URL | `/ws` (SockJS autorisé en fallback Spring) |
 | Protocole | STOMP 1.2 |
-| Heartbeat | recommandé 10s / 10s |
+| Heartbeat | obligatoire 10s / 10s (détection de perte réseau en magasin) |
 
 Le client s'abonne après `CONNECT` :
 

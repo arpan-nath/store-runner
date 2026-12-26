@@ -56,10 +56,13 @@ Les dossiers `backend/` et `frontend/` seront ajoutés dans les tâches suivante
 
 Les tests ciblent d'abord les règles qui cassent le plancher si elles dérivent :
 
-- garde-fou stock à la création de ticket et à la proposition / acceptation d'alternative (`VARIANT_OUT_OF_STOCK`)
+- garde-fou stock à la création de ticket et à la proposition / acceptation d'alternative (`VARIANT_OUT_OF_STOCK`), avec `SELECT … FOR UPDATE`
 - machine à états : transitions autorisées et interdites
-- transaction atomique de `/out-of-stock` (ticket + variante à 0 / indisponible)
-- sélection d'alternatives : même produit, variante distincte, stock disponible
+- concurrence runners : mise à jour conditionnelle sur le statut lu, retry idempotent
+- transaction atomique de `/out-of-stock` (ticket + variante à 0 / indisponible) ; tickets frères laissés ouverts
+- appartenance de la variante au `storeId` du ticket
+- allocation concurrente de `ticketNumber`
+- sélection d'alternatives : même produit, variante distincte, stock disponible, tri naturel des tailles
 
 Le Backend vise `mvn test`. Le Frontend vise `npm run lint`, `npm run typecheck` et `npm run build`.
 

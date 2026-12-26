@@ -5,6 +5,9 @@
 --
 -- Convention : snake_case en base. Le contrat REST / WebSocket expose les mêmes
 -- champs en camelCase (store_id → storeId). Voir docs/api-contract.md.
+-- Horodatages DATETIME(3) : UTC. Session : SET time_zone = '+00:00'.
+-- ticket_number : alloué sous verrou de la ligne stores (voir api-contract §2.4).
+-- tickets.store_id vs variante : contrôle applicatif (pas de FK composite).
 --
 -- Application :
 --   mysql -u root -p < docs/schema.sql
@@ -77,7 +80,8 @@ CREATE TABLE IF NOT EXISTS product_variants (
 -- ---------------------------------------------------------------------------
 -- tickets
 -- File KDS : INDEX (store_id, status, created_at)
--- ticket_number : séquence monotone par magasin (affichage KDS)
+-- ticket_number : séquence monotone par magasin (affichage KDS),
+-- allouée dans la transaction de création sous SELECT ... FOR UPDATE sur stores.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS tickets (
   id                      BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
