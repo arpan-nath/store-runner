@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useApp, useRealtime } from "@/components/AppProviders";
 import { CatalogFilters, useCatalogFilter } from "@/components/CatalogFilters";
+import { RequireAuth } from "@/components/RequireAuth";
 import { Loading, ProductThumb } from "@/components/ui";
 import { useAction } from "@/hooks/useAction";
 import { patchVariantStock } from "@/lib/api";
@@ -19,6 +20,14 @@ function preview(patch: PatchStockRequest): Partial<Variant> {
 }
 
 export function StockView() {
+  return (
+    <RequireAuth path="/stock">
+      <StockScreen />
+    </RequireAuth>
+  );
+}
+
+function StockScreen() {
   const { t } = useApp();
   const { products, loading, applyVariant } = useRealtime();
   const { isBusy, run } = useAction();

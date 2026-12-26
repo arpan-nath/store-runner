@@ -1,21 +1,35 @@
 import { API_URL } from "@/lib/config";
+import { expireSession, loadSession } from "@/lib/session";
 import type {
   AlternativesResponse,
   ApiErrorCode,
   ApiErrorResponse,
+  CreateProductRequest,
+  CreateStaffRequest,
   CreateTicketRequest,
+  CreateVariantRequest,
   DailyStatsResponse,
   HealthResponse,
   OutOfStockResponse,
   PatchStockRequest,
+  PinLoginRequest,
+  PinLoginResponse,
+  Product,
   ProductLookupResponse,
   ProductsQuery,
   ProductsResponse,
   PushSubscribeRequest,
   PushUnsubscribeRequest,
+  StaffListResponse,
+  StaffMember,
+  StaffProfile,
+  StoresResponse,
   Ticket,
   TicketsResponse,
   TicketStatus,
+  UpdateProductRequest,
+  UpdateStaffRequest,
+  UpdateVariantRequest,
   VapidPublicKeyResponse,
   Variant,
 } from "@/types/api";
@@ -36,6 +50,16 @@ const API_ERROR_CODES: Record<ApiErrorCode, true> = {
   ALTERNATIVE_INVALID: true,
   TICKET_ALREADY_RESOLVED: true,
   TICKET_CONFLICT: true,
+  INVALID_CREDENTIALS: true,
+  RATE_LIMITED: true,
+  UNAUTHORIZED: true,
+  FORBIDDEN: true,
+  PIN_ALREADY_IN_USE: true,
+  STAFF_NAME_EXISTS: true,
+  STAFF_NOT_FOUND: true,
+  LAST_MANAGER_REQUIRED: true,
+  PRODUCT_SKU_EXISTS: true,
+  VARIANT_CONFLICT: true,
   INTERNAL_ERROR: true,
 };
 
@@ -53,6 +77,11 @@ export class ApiClientError extends Error {
   }
 }
 
+/** Session refusée par le serveur ; ne concerne jamais un PIN incorrect. */
+export function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiClientError && error.code === "UNAUTHORIZED";
+}
+
 function isApiError(value: unknown): value is ApiErrorResponse {
   if (typeof value !== "object" || value === null) return false;
   const { code, message, timestamp } = value as Record<string, unknown>;
@@ -62,6 +91,23 @@ function isApiError(value: unknown): value is ApiErrorResponse {
     typeof message === "string" &&
     typeof timestamp === "string"
   );
+}
+
+/** Filtres de sécurité et proxys répondent souvent sans corps JSON : le statut suffit. */
+const CODE_BY_STATUS: Partial<Record<number, ApiErrorCode>> = {
+  401: "UNAUTHORIZED",
+  403: "FORBIDDEN",
+  429: "RATE_LIMITED",
+};
+
+function parseBody(text: string, status: number, allowEmpty = false): unknown {
+  if (allowEmpty && text.trim() === "") return undefined;
+  try {
+    return JSON.parse(text);
+  } catch (cause) {
+    if (status in CODE_BY_STATUS) return undefined;
+    throw cause;
+  }
 }
 
 type QueryValue = string | number | boolean | undefined;
@@ -83,8 +129,15 @@ async function request<T>(
     body?: object;
     /** Réponse sans contenu attendue (204, ou 2xx au corps vide). */
     allowEmpty?: boolean;
+    /** Endpoint public : aucun jeton envoyé, un 401 ne ferme pas la session. */
+    isPublic?: boolean;
   } = {},
 ): Promise<T> {
+  const token = options.isPublic ? undefined : loadSession()?.token;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.body) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
+
   let response: Response;
   let payload: unknown;
   try {
@@ -92,13 +145,10 @@ async function request<T>(
       method,
       cache: "no-store",
       signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: options.body
-        ? { Accept: "application/json", "Content-Type": "application/json" }
-        : { Accept: "application/json" },
+      headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
-    const text = await response.text();
-    payload = options.allowEmpty && text.trim() === "" ? undefined : JSON.parse(text);
+    payload = parseBody(await response.text(), response.status, options.allowEmpty);
   } catch (cause) {
     throw new ApiClientError(0, {
       code: "NETWORK_ERROR",
@@ -108,12 +158,20 @@ async function request<T>(
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !options.isPublic) {
+      if (token) expireSession(token);
+      throw new ApiClientError(401, {
+        code: "UNAUTHORIZED",
+        message: isApiError(payload) ? payload.message : "HTTP 401",
+        timestamp: isApiError(payload) ? payload.timestamp : new Date().toISOString(),
+      });
+    }
     throw new ApiClientError(
       response.status,
       isApiError(payload)
         ? payload
         : {
-            code: "INTERNAL_ERROR",
+            code: CODE_BY_STATUS[response.status] ?? "INTERNAL_ERROR",
             message: `HTTP ${response.status}`,
             timestamp: new Date().toISOString(),
           },
@@ -123,7 +181,21 @@ async function request<T>(
 }
 
 export function getHealth(): Promise<HealthResponse> {
-  return request("GET", "/health");
+  return request("GET", "/health", { isPublic: true });
+}
+
+export function getStores(): Promise<StoresResponse> {
+  return request("GET", "/stores", { isPublic: true });
+}
+
+export function pinLogin(body: PinLoginRequest): Promise<PinLoginResponse> {
+  return request("POST", "/auth/pin-login", { body, isPublic: true });
+}
+
+/** Accepte le profil à plat (contrat) ou enveloppé dans `{ staff }`. */
+export async function getMe(): Promise<StaffProfile> {
+  const data = await request<StaffProfile | { staff: StaffProfile }>("GET", "/auth/me");
+  return "staff" in data ? data.staff : data;
 }
 
 export function getProducts(
@@ -214,4 +286,32 @@ export function subscribePush(body: PushSubscribeRequest): Promise<void> {
 
 export function unsubscribePush(body: PushUnsubscribeRequest): Promise<void> {
   return request("DELETE", "/push/subscribe", { body, allowEmpty: true });
+}
+
+export function getStaff(): Promise<StaffListResponse> {
+  return request("GET", "/admin/staff");
+}
+
+export function createStaff(body: CreateStaffRequest): Promise<StaffMember> {
+  return request("POST", "/admin/staff", { body });
+}
+
+export function updateStaff(staffId: number, body: UpdateStaffRequest): Promise<StaffMember> {
+  return request("PATCH", `/admin/staff/${staffId}`, { body });
+}
+
+export function createProduct(body: CreateProductRequest): Promise<Product> {
+  return request("POST", "/admin/products", { body });
+}
+
+export function updateProduct(productId: number, body: UpdateProductRequest): Promise<Product> {
+  return request("PATCH", `/admin/products/${productId}`, { body });
+}
+
+export function createVariant(productId: number, body: CreateVariantRequest): Promise<Variant> {
+  return request("POST", `/admin/products/${productId}/variants`, { body });
+}
+
+export function updateVariant(variantId: number, body: UpdateVariantRequest): Promise<Variant> {
+  return request("PATCH", `/admin/variants/${variantId}`, { body });
 }

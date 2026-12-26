@@ -73,6 +73,16 @@ export type ApiErrorCode =
   | "ALTERNATIVE_INVALID"
   | "TICKET_ALREADY_RESOLVED"
   | "TICKET_CONFLICT"
+  | "INVALID_CREDENTIALS"
+  | "RATE_LIMITED"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN"
+  | "PIN_ALREADY_IN_USE"
+  | "STAFF_NAME_EXISTS"
+  | "STAFF_NOT_FOUND"
+  | "LAST_MANAGER_REQUIRED"
+  | "PRODUCT_SKU_EXISTS"
+  | "VARIANT_CONFLICT"
   | "INTERNAL_ERROR";
 
 export interface ApiErrorResponse {
@@ -175,6 +185,88 @@ export interface DailyStatsResponse {
   outOfStockRate: number;
   topOutOfStockVariants: TopOutOfStockVariant[];
 }
+
+export type StaffRole = "ASSOCIATE" | "RUNNER" | "MANAGER";
+
+export interface StoreSummary {
+  id: number;
+  code: string;
+  name: string;
+}
+
+export interface StoresResponse {
+  items: StoreSummary[];
+}
+
+export interface StaffProfile {
+  id: number;
+  storeId: number;
+  storeCode: string;
+  storeName: string;
+  name: string;
+  role: StaffRole;
+}
+
+export interface PinLoginRequest {
+  storeCode: string;
+  pin: string;
+}
+
+export interface PinLoginResponse {
+  token: string;
+  expiresAt: string;
+  staff: StaffProfile;
+}
+
+export interface StaffMember {
+  id: number;
+  storeId: number;
+  name: string;
+  role: StaffRole;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StaffListResponse {
+  storeId: number;
+  items: StaffMember[];
+}
+
+export interface CreateStaffRequest {
+  name: string;
+  role: StaffRole;
+  pin: string;
+}
+
+export interface UpdateStaffRequest {
+  name?: string;
+  role?: StaffRole;
+  pin?: string;
+  isActive?: boolean;
+}
+
+export interface CreateVariantRequest {
+  variantSku: string;
+  size: string;
+  color: string;
+  stockQuantity: number;
+  isAvailable?: boolean;
+  locationCode?: string;
+}
+
+export type UpdateVariantRequest = Partial<CreateVariantRequest>;
+
+export interface CreateProductRequest {
+  sku: string;
+  name: string;
+  brand: string;
+  category: string;
+  imageUrl?: string;
+  variants?: CreateVariantRequest[];
+}
+
+export type UpdateProductRequest = Partial<Omit<CreateProductRequest, "variants">>;
 
 export interface WsEnvelope<T, K extends string = string> {
   type: K;

@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from "react";
 import { useApp, useRealtime } from "@/components/AppProviders";
+import { isUnauthorized } from "@/lib/api";
 
 export interface ActionRunner {
   isBusy: (key: number) => boolean;
@@ -39,7 +40,8 @@ export function useAction(): ActionRunner {
         const message = describeError?.(error);
         if (message) toast("error", message);
         else toastError(error);
-        void resync();
+        // Session fermée : la vue disparaît au profit de `/login`.
+        if (!isUnauthorized(error)) void resync();
         return false;
       } finally {
         inFlight.current.delete(key);

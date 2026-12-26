@@ -1,4 +1,23 @@
-import type { Product, Ticket, Variant, VariantWithProduct } from "@/types/api";
+import { ApiClientError, type ClientErrorCode } from "@/lib/api";
+import type { Product, StaffProfile, Ticket, Variant, VariantWithProduct } from "@/types/api";
+
+export const TOKEN = "jwt-camille";
+
+export function makeStaff(overrides: Partial<StaffProfile> = {}): StaffProfile {
+  return {
+    id: 1,
+    storeId: 1,
+    storeCode: "MTL-01",
+    storeName: "Montréal Centre",
+    name: "Camille",
+    role: "MANAGER",
+    ...overrides,
+  };
+}
+
+export function apiError(status: number, code: ClientErrorCode): ApiClientError {
+  return new ApiClientError(status, { code, message: code, timestamp: "t" });
+}
 
 export function makeVariant(overrides: Partial<Variant> = {}): Variant {
   return {

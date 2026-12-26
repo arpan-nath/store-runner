@@ -11,9 +11,9 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { AuthProvider, useAuth } from "@/components/AuthProvider";
 import { useStoreRealtime, type StoreRealtime } from "@/hooks/useStoreRealtime";
-import { ApiClientError } from "@/lib/api";
-import { STORE_ID } from "@/lib/config";
+import { ApiClientError, isUnauthorized } from "@/lib/api";
 import { errorLabel, translate, type Locale, type MessageKey, type MessageVars } from "@/lib/i18n";
 import {
   DEFAULT_PROFILE,
@@ -33,8 +33,6 @@ interface Toast {
 
 interface AppContextValue {
   profile: UserProfile;
-  /** Faux pendant le rendu serveur et l'hydratation (profil pas encore lu). */
-  ready: boolean;
   locale: Locale;
   t: (key: MessageKey, vars?: MessageVars) => string;
   updateProfile: (patch: Partial<UserProfile>) => void;
@@ -66,16 +64,18 @@ const TOAST_STYLE: Record<ToastTone, string> = {
   info: "bg-blue-700",
 };
 
-const subscribeNever = () => () => undefined;
-
 export function AppProviders({ children }: { children: ReactNode }) {
-  const profile = useSyncExternalStore(subscribeProfile, loadProfile, () => DEFAULT_PROFILE);
-  const ready = useSyncExternalStore(
-    subscribeNever,
-    () => true,
-    () => false,
+  return (
+    <AuthProvider>
+      <AppShell>{children}</AppShell>
+    </AuthProvider>
   );
-  const realtime = useStoreRealtime(STORE_ID);
+}
+
+function AppShell({ children }: { children: ReactNode }) {
+  const { staff, token } = useAuth();
+  const profile = useSyncExternalStore(subscribeProfile, loadProfile, () => DEFAULT_PROFILE);
+  const realtime = useStoreRealtime(staff && token ? { storeId: staff.storeId, token } : null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const nextToastId = useRef(0);
   const { locale } = profile;
@@ -100,18 +100,20 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const app = useMemo<AppContextValue>(
     () => ({
       profile,
-      ready,
       locale,
       t: (key, vars) => translate(locale, key, vars),
       updateProfile: saveProfile,
       toast,
-      toastError: (error) =>
+      toastError: (error) => {
+        // Session fermée : `/login` l'explique déjà.
+        if (isUnauthorized(error)) return;
         toast(
           "error",
           errorLabel(locale, error instanceof ApiClientError ? error.code : "INTERNAL_ERROR"),
-        ),
+        );
+      },
     }),
-    [locale, profile, ready, toast],
+    [locale, profile, toast],
   );
 
   return (

@@ -1,14 +1,14 @@
 "use client";
 
-import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ActiveRequests } from "@/components/ActiveRequests";
 import { AlternativeBanner } from "@/components/AlternativeBanner";
 import { useApp, useRealtime } from "@/components/AppProviders";
+import { useStaff } from "@/components/AuthProvider";
 import { CatalogFilters, useCatalogFilter, type CatalogFilter } from "@/components/CatalogFilters";
-import { IdentityGate } from "@/components/IdentityGate";
 import { ProductCard, type RequestState } from "@/components/ProductCard";
 import { PushToggleButton } from "@/components/PushToggleButton";
+import { RequireAuth } from "@/components/RequireAuth";
 import { ScannedProduct } from "@/components/ScannedProduct";
 import { ScannerModal } from "@/components/ScannerModal";
 import { Loading } from "@/components/ui";
@@ -20,9 +20,9 @@ import {
   lookupProductByCode,
   respondToAlternative,
 } from "@/lib/api";
-import { STORE_ID } from "@/lib/config";
 import { formatTicketNumber, isVariantRequestable, resolveTicketVariant } from "@/lib/domain";
 import { zoneLabel } from "@/lib/i18n";
+import { FLOOR_ZONES } from "@/lib/storage";
 import type { Product, Ticket, Variant } from "@/types/api";
 
 /** La variante reste verrouillée un instant après l'envoi : un double tap ne crée pas de doublon. */
@@ -46,14 +46,16 @@ interface ScanMatch {
 
 export function FloorView() {
   return (
-    <IdentityGate needsZone>
+    <RequireAuth path="/floor">
       <FloorScreen />
-    </IdentityGate>
+    </RequireAuth>
   );
 }
 
 function FloorScreen() {
-  const { profile, locale, t, toast, toastError } = useApp();
+  const { name, storeId } = useStaff();
+  const { profile, updateProfile, locale, t, toast, toastError } = useApp();
+  const zoneSelectId = useId();
   const { tickets, products, loading, applyTicket, applyProduct, onTicketEvent } = useRealtime();
   const requests = useAction();
   const responses = useAction();
@@ -64,7 +66,7 @@ function FloorScreen() {
   /** Incrémenté à la fermeture : une recherche abandonnée ne doit plus rien afficher. */
   const scanSession = useRef(0);
   const [requestStates, setRequestStates] = useState<Record<number, RequestState>>({});
-  const { name, zone } = profile;
+  const { zone } = profile;
   /** Dernier statut vu, y compris après disparition du ticket de la file active. */
   const lastStatusById = useRef(new Map<number, Ticket["status"]>());
   const sentLockTimers = useRef(new Map<number, number>());
@@ -114,7 +116,7 @@ function FloorScreen() {
       setState("sending");
       const sent = await runRequest(variant.id, async () => {
         const ticket = await createTicket({
-          storeId: STORE_ID,
+          storeId,
           requestedVariantId: variant.id,
           associateName: name,
           zoneLabel: zone,
@@ -135,7 +137,7 @@ function FloorScreen() {
       }, SENT_LOCK_MS);
       sentLockTimers.current.set(variant.id, timer);
     },
-    [applyTicket, name, runRequest, t, toast, zone],
+    [applyTicket, name, runRequest, storeId, t, toast, zone],
   );
 
   const handleRespond = (ticket: Ticket, accepted: boolean) =>
@@ -167,7 +169,7 @@ function FloorScreen() {
   const handleCode = async (code: string) => {
     const session = scanSession.current;
     try {
-      const { product, matchedVariantId } = await lookupProductByCode(STORE_ID, code);
+      const { product, matchedVariantId } = await lookupProductByCode(storeId, code);
       if (session !== scanSession.current) return;
       applyProduct(product);
       catalog.setQuery("");
@@ -208,22 +210,28 @@ function FloorScreen() {
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-3 py-3 pb-28 sm:px-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Link
-          href="/"
-          className="flex min-h-12 flex-1 items-center justify-between gap-3 rounded-xl bg-white px-4 font-semibold"
-        >
-          <span>
-            {name}, {zoneLabel(locale, zone)}
-          </span>
-          <span className="text-sm text-blue-700 underline underline-offset-4">
-            {t("editIdentity")}
-          </span>
-        </Link>
-        <PushToggleButton role="ASSOCIATE" subscriberName={name || undefined} />
+        <div className="flex min-h-12 flex-1 items-center gap-2 rounded-xl bg-white pl-4">
+          <label htmlFor={zoneSelectId} className="text-sm font-medium text-neutral-600">
+            {t("zone")}
+          </label>
+          <select
+            id={zoneSelectId}
+            value={zone}
+            onChange={(event) => updateProfile({ zone: event.target.value })}
+            className="min-h-12 min-w-0 flex-1 rounded-xl bg-white px-2 text-base font-semibold"
+          >
+            {FLOOR_ZONES.map((value) => (
+              <option key={value} value={value}>
+                {zoneLabel(locale, value)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <PushToggleButton role="ASSOCIATE" />
       </div>
 
       {proposals.length > 0 && (
-        <div className="sticky top-[calc(6rem+env(safe-area-inset-top))] z-20 flex max-h-[65dvh] flex-col gap-3 overflow-y-auto rounded-2xl md:top-[calc(3rem+env(safe-area-inset-top))]">
+        <div className="sticky top-[calc(6rem+env(safe-area-inset-top))] z-20 flex max-h-[65dvh] flex-col gap-3 overflow-y-auto rounded-2xl lg:top-[calc(3rem+env(safe-area-inset-top))]">
           {proposals.map((ticket) => (
             <AlternativeBanner
               key={ticket.id}

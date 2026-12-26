@@ -36,7 +36,15 @@ export interface StoreRealtime {
   onTicketEvent: (listener: TicketListener) => () => void;
 }
 
-export function useStoreRealtime(storeId: number): StoreRealtime {
+/**
+ * Données temps réel du magasin de la session. `session` à `null` : aucun appel, aucun
+ * socket. Un changement de magasin ou de jeton repart d'un état vide.
+ */
+export function useStoreRealtime(
+  session: { storeId: number; token: string } | null,
+): StoreRealtime {
+  const storeId = session?.storeId ?? null;
+  const token = session?.token ?? null;
   const [tickets, setTickets] = useState<LiveTicket[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
@@ -55,12 +63,15 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
   /** Produits ajoutés par scan : conservés même si `GET /products` ne les liste pas. */
   const scannedIds = useRef(new Set<number>());
   const latestTickets = useRef<LiveTicket[]>([]);
+  /** Magasin affiché : écarte les réponses REST arrivées après un changement d'employé. */
+  const currentStoreId = useRef<number | null>(null);
 
   useEffect(() => {
     latestTickets.current = tickets;
   }, [tickets]);
 
   const applyTicket = useCallback((ticket: Ticket) => {
+    if (ticket.storeId !== currentStoreId.current) return;
     if (isTicketTerminal(ticket.status)) closedIds.current.add(ticket.id);
     else if (closedIds.current.has(ticket.id)) return;
     journal.current?.tickets.push(ticket);
@@ -74,6 +85,7 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
   }, []);
 
   const applyProduct = useCallback((product: Product) => {
+    if (product.storeId !== currentStoreId.current) return;
     scannedIds.current.add(product.id);
     journal.current?.variants.push(...product.variants);
     setProducts((prev) => upsertProduct(prev, product));
@@ -88,9 +100,10 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
    * sans événement : on relit les ruptures pour prévenir l'associé qui attend.
    */
   const reportMissedOutOfStock = useCallback(
-    async (vanished: ReadonlySet<number>) => {
+    async (storeId: number, vanished: ReadonlySet<number>) => {
       try {
         const { items } = await getTickets(storeId, "OUT_OF_STOCK");
+        if (storeId !== currentStoreId.current) return;
         for (const ticket of items) {
           if (!vanished.has(ticket.id) || closedIds.current.has(ticket.id)) continue;
           closedIds.current.add(ticket.id);
@@ -100,10 +113,11 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
         // Information complémentaire : la file principale est déjà à jour.
       }
     },
-    [emit, storeId],
+    [emit],
   );
 
   const resync = useCallback(async () => {
+    if (storeId === null || storeId !== currentStoreId.current) return;
     const id = ++syncId.current;
     const pending: { tickets: Ticket[]; variants: Variant[] } = { tickets: [], variants: [] };
     journal.current = pending;
@@ -123,7 +137,7 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
           .map((t) => t.id)
           .filter((ticketId) => !present.has(ticketId) && !closedIds.current.has(ticketId)),
       );
-      if (vanished.size > 0) void reportMissedOutOfStock(vanished);
+      if (vanished.size > 0) void reportMissedOutOfStock(storeId, vanished);
 
       setTickets((prev) => {
         const merged = pending.tickets.reduce<LiveTicket[]>(
@@ -163,14 +177,19 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
   }, [emit, reportMissedOutOfStock, storeId]);
 
   useEffect(() => {
+    if (storeId === null || token === null) return;
+    currentStoreId.current = storeId;
     void resync();
     const connection = connectRealtime({
       url: WS_URL,
       storeId,
+      token,
       onStatus: setConnection,
       // Recharge aussi à la première connexion : couvre l'intervalle entre le
       // GET initial et l'abonnement.
       onConnected: () => void resync(),
+      // Le socket ne dit pas pourquoi : si le jeton a expiré, le REST répondra 401.
+      onRejected: () => void resync(),
       onTicket: (type, ticket) => {
         applyTicket(ticket);
         if (type === "TICKET_UPDATED") {
@@ -192,10 +211,22 @@ export function useStoreRealtime(storeId: number): StoreRealtime {
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
-      syncId.current += 1;
       connection.close();
+      currentStoreId.current = null;
+      syncId.current += 1;
+      closedIds.current = new Set();
+      announcedIds.current = null;
+      journal.current = null;
+      scannedIds.current = new Set();
+      latestTickets.current = [];
+      setTickets([]);
+      setProducts([]);
+      setConnection("connecting");
+      setLoading(true);
+      setSyncing(false);
+      setSyncFailed(false);
     };
-  }, [applyTicket, applyVariant, emit, resync, storeId]);
+  }, [applyTicket, applyVariant, emit, resync, storeId, token]);
 
   const onTicketEvent = useCallback((listener: TicketListener) => {
     const set = listeners.current;
