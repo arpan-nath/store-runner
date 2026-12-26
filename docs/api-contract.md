@@ -20,6 +20,7 @@ Contrat partagé Backend / Frontend. Les noms de champs JSON sont en **camelCase
 | `location_code` | `locationCode` |
 | `image_url` | `imageUrl` |
 | `product_id` | `productId` |
+| `subscriber_name` | `subscriberName` |
 
 Horodatages : ISO-8601 UTC (`2026-12-26T02:20:00.000Z`).  
 Les colonnes `DATETIME(3)` sont stockées en UTC. La session MySQL et l'application utilisent `time_zone = '+00:00'`.  
@@ -52,13 +53,14 @@ Toute erreur HTTP renvoie :
 | --- | --- | --- |
 | 400 | `VALIDATION_ERROR` | Corps ou query invalide (champ manquant, type incorrect, `stockQuantity < 0`) |
 | 404 | `STORE_NOT_FOUND` | `storeId` inconnu |
-| 404 | `PRODUCT_NOT_FOUND` | `productId` inconnu |
+| 404 | `PRODUCT_NOT_FOUND` | `productId` inconnu, ou aucun produit pour le `code` recherché (§4.12) |
 | 404 | `VARIANT_NOT_FOUND` | `variantId` inconnu |
 | 404 | `TICKET_NOT_FOUND` | `ticketId` inconnu |
 | 409 | `VARIANT_OUT_OF_STOCK` | Garde-fou stock : `stockQuantity <= 0` **ou** `isAvailable = false` |
 | 409 | `INVALID_TICKET_TRANSITION` | Transition d'état interdite |
 | 409 | `ALTERNATIVE_INVALID` | Alternative hors produit, identique à la variante demandée, ou magasin différent |
 | 409 | `TICKET_ALREADY_RESOLVED` | Action sur un ticket terminal (`OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`) |
+| 409 | `TICKET_CONFLICT` | Annulation (`/cancel`) d'un ticket qui n'est plus `PENDING` |
 | 500 | `INTERNAL_ERROR` | Erreur non prévue |
 
 ---
@@ -135,8 +137,8 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
                               │
                               ▼
                           PENDING
-                     ┌────┼──────────────┐
-                     │    │              │
+          /cancel    ┌────┼──────────────┐
+   CANCELLED ◄───────┤    │              │
               /found │    │ /out-of-stock│ /propose-alternative
                      │    │              │
                      ▼    ▼              ▼
@@ -156,9 +158,9 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
                                      COMPLETED
 ```
 
-`CANCELLED` est réservé (aucun endpoint public en v1). Un ticket `CANCELLED` est terminal.
+`CANCELLED` n'est atteignable que depuis `PENDING`, via `/cancel` (§4.13). Un ticket `CANCELLED` est terminal.
 
-**Limite v1.** Sans endpoint d'annulation, un ticket abandonné (`PENDING`, `FOUND`, proposition en cours) reste `ACTIVE` jusqu'à une action Runner / Associé prévue par cette machine.
+**Limite.** Dès qu'un runner a répondu, l'annulation n'est plus possible : un ticket abandonné ensuite (`FOUND`, proposition en cours) reste `ACTIVE` jusqu'à une action Runner / Associé prévue par cette machine.
 
 ### 3.1 Transitions autorisées
 
@@ -176,10 +178,11 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
 | `POST .../alternative-response` `{ "accepted": true }` | `ALTERNATIVE_PROPOSED` | `ALTERNATIVE_ACCEPTED` | Recontrôle stock de l'alternative |
 | `POST .../alternative-response` `{ "accepted": false }` | `ALTERNATIVE_PROPOSED` | `ALTERNATIVE_DECLINED` | `alternativeVariantId` conservé pour l'historique |
 | `POST .../complete` | `FOUND` | `COMPLETED` | `resolvedAt` renseigné |
+| `POST .../cancel` | `PENDING` | `CANCELLED` | `resolvedAt` renseigné ; stock inchangé |
 
 ### 3.2 Transitions interdites (extrait)
 
-Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal), **sauf** le retry idempotent de la même action décrit en §3.3.
+Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal), **sauf** le retry idempotent de la même action décrit en §3.3, et `/cancel` dont tout refus renvoie `409 TICKET_CONFLICT`.
 
 | Depuis | Action | Résultat |
 | --- | --- | --- |
@@ -197,7 +200,9 @@ Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_
 | `OUT_OF_STOCK` | autre action | `TICKET_ALREADY_RESOLVED` |
 | `COMPLETED` | `/complete` | retry idempotent §3.3 → `200` |
 | `COMPLETED` | autre action | `TICKET_ALREADY_RESOLVED` |
-| `CANCELLED` | toute action | `TICKET_ALREADY_RESOLVED` |
+| `CANCELLED` | `/cancel` | retry idempotent §3.3 → `200` |
+| `CANCELLED` | autre action | `TICKET_ALREADY_RESOLVED` |
+| tout statut sauf `PENDING` et `CANCELLED` | `/cancel` | `TICKET_CONFLICT` |
 
 `/complete` n'est autorisé que depuis `FOUND` : le runner doit d'abord confirmer « J'ai l'item ».
 
@@ -212,7 +217,7 @@ Deux actions simultanées sur le même ticket (ex. `/found` contre `/out-of-stoc
    `UPDATE tickets SET status = :cible, … WHERE id = :id AND status = :statutLu`.
 3. Si `0` ligne est mise à jour, un autre acteur a gagné la course. Relire le ticket :
    - s'il est déjà dans l'état cible de **la même action**, répondre `200` avec l'état courant (retry idempotent, pas de second effet de bord, pas de second événement WebSocket) ;
-   - sinon répondre `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si l'état relu est terminal).
+   - sinon répondre `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si l'état relu est terminal ; `409 TICKET_CONFLICT` pour `/cancel`).
 
 Pas de colonne `version` en v1 : le statut lu fait office de jeton de concurrence. Un test Backend de concurrence (`/found` vs `/out-of-stock` sur le même ticket) est obligatoire.
 
@@ -225,6 +230,7 @@ Retry identique après timeout réseau :
 | `/propose-alternative` | `ALTERNATIVE_PROPOSED` avec le même `alternativeVariantId` | `200` ticket courant |
 | `/alternative-response` | `ALTERNATIVE_ACCEPTED` ou `ALTERNATIVE_DECLINED` selon `accepted` | `200` ticket courant |
 | `/complete` | `COMPLETED` | `200` ticket courant |
+| `/cancel` | `CANCELLED` | `200` ticket courant |
 
 ---
 
@@ -660,6 +666,215 @@ Uniquement depuis `FOUND`. Retry idempotent si le ticket est déjà `COMPLETED` 
 
 ---
 
+### 4.12 `GET /api/v1/products/lookup`
+
+Recherche exacte d'un code scanné ou saisi (code-barres / SKU).
+
+**Query**
+
+| Param | Type | Défaut | Description |
+| --- | --- | --- | --- |
+| `storeId` | number | requis | Magasin |
+| `code` | string | requis | Non vide ; espaces de début et de fin ignorés |
+
+Recherche insensible à la casse, limitée au magasin, dans cet ordre :
+
+1. `variantSku` exact → `matchedVariantId` = la variante trouvée ;
+2. sinon `sku` du produit exact → `matchedVariantId = null`.
+
+`variantSku` n'est unique que par produit : si plusieurs produits du magasin le partagent, la variante de plus petit `id` est retenue.
+
+**Réponse `200`** : `product` a la même forme que dans §4.2, avec **toutes** ses variantes (y compris non demandables), triées par taille en ordre naturel puis `color`.
+
+```json
+{
+  "product": {
+    "id": 10,
+    "storeId": 1,
+    "sku": "NK-AIR-MAX-90",
+    "name": "Air Max 90",
+    "brand": "Nike",
+    "category": "chaussures",
+    "imageUrl": "https://cdn.example/air-max-90.jpg",
+    "createdAt": "2026-12-01T10:00:00.000Z",
+    "variants": [
+      {
+        "id": 42,
+        "productId": 10,
+        "variantSku": "NK-AIR-MAX-90-8-BLK",
+        "size": "8",
+        "color": "Noir",
+        "stockQuantity": 2,
+        "isAvailable": true,
+        "locationCode": "B-12",
+        "updatedAt": "2026-12-26T01:00:00.000Z"
+      }
+    ]
+  },
+  "matchedVariantId": 42
+}
+```
+
+**Erreurs** : `400 VALIDATION_ERROR` (`storeId` ou `code` manquant, `code` vide), `404 STORE_NOT_FOUND`, `404 PRODUCT_NOT_FOUND`.
+
+---
+
+### 4.13 `POST /api/v1/tickets/{ticketId}/cancel`
+
+Annulation Associé en 1 tap, tant qu'aucun runner n'a répondu.
+
+**Corps** (optionnel : corps absent, `{}` ou)
+
+```json
+{
+  "associateName": "Lina"
+}
+```
+
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `associateName` | string | optionnel, max 80 ; validé mais non enregistré (le ticket garde l'associé qui l'a créé) |
+
+**Réponse `200`** : ticket complet (même forme qu'un élément de §4.5), `status = CANCELLED`, `resolvedAt` renseigné.
+
+Uniquement depuis `PENDING`. Écriture conditionnelle et retry idempotent si le ticket est déjà `CANCELLED` : §3.3.
+
+Événement : `TICKET_UPDATED` (omis si retry idempotent sans changement).
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 TICKET_NOT_FOUND`, `409 TICKET_CONFLICT` (tout autre statut, y compris si un runner gagne la course).
+
+---
+
+### 4.14 `GET /api/v1/push/vapid-public-key`
+
+Clé publique à passer à `PushManager.subscribe()` (`applicationServerKey`).
+
+**Réponse `200`**
+
+```json
+{
+  "enabled": true,
+  "publicKey": "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U"
+}
+```
+
+Si `VAPID_PUBLIC_KEY` ou `VAPID_PRIVATE_KEY` n'est pas configurée côté serveur : `{ "enabled": false, "publicKey": null }`. Les abonnements restent acceptés, mais rien n'est envoyé.
+
+| Variable d'environnement | Description |
+| --- | --- |
+| `VAPID_PUBLIC_KEY` | Clé publique P-256, base64url |
+| `VAPID_PRIVATE_KEY` | Clé privée P-256, base64url (secret) |
+| `VAPID_SUBJECT` | Contact `mailto:` ou `https:` ; défaut `mailto:admin@storerunner.local` |
+
+---
+
+### 4.15 `POST /api/v1/push/subscribe`
+
+Enregistre l'abonnement Web Push d'un navigateur. Upsert par `endpoint`.
+
+**Corps**
+
+```json
+{
+  "storeId": 1,
+  "role": "ASSOCIATE",
+  "subscriberName": "Camille",
+  "endpoint": "https://fcm.googleapis.com/fcm/send/abc123",
+  "keys": {
+    "p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+    "auth": "tBHItJI5svbpez7KI4CCXg"
+  }
+}
+```
+
+| Champ | Type | Règles |
+| --- | --- | --- |
+| `storeId` | number | requis, magasin existant |
+| `role` | string | requis, `RUNNER` ou `ASSOCIATE` |
+| `subscriberName` | string | optionnel, max 80 ; espaces de bord retirés, vide → `null` |
+| `endpoint` | string | requis, non vide, max 512 |
+| `keys.p256dh` | string | requis, non vide, max 255 |
+| `keys.auth` | string | requis, non vide, max 255 |
+
+**Réponse** : `201` à la création, `200` si l'`endpoint` existait déjà (tous les autres champs sont remplacés, l'`id` est conservé).
+
+```json
+{
+  "id": 7,
+  "storeId": 1,
+  "role": "ASSOCIATE",
+  "endpoint": "https://fcm.googleapis.com/fcm/send/abc123"
+}
+```
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`.
+
+---
+
+### 4.16 `DELETE /api/v1/push/subscribe`
+
+Supprime un abonnement.
+
+**Corps**
+
+```json
+{
+  "endpoint": "https://fcm.googleapis.com/fcm/send/abc123"
+}
+```
+
+**Réponse `204`** sans corps, que l'abonnement ait existé ou non (idempotent).
+
+**Erreurs** : `400 VALIDATION_ERROR` (`endpoint` manquant ou vide).
+
+---
+
+### 4.17 `GET /api/v1/stores/{storeId}/stats/today`
+
+Statistiques KDS du jour. La journée est la **journée UTC** courante, et le périmètre est l'ensemble des tickets **créés** dans `[00:00, lendemain 00:00[`.
+
+**Réponse `200`**
+
+```json
+{
+  "storeId": 1,
+  "date": "2026-12-26",
+  "totalTickets": 24,
+  "activeTickets": 3,
+  "foundCount": 1,
+  "completedCount": 16,
+  "outOfStockCount": 4,
+  "alternativeProposedCount": 1,
+  "alternativeAcceptedCount": 0,
+  "cancelledCount": 1,
+  "avgResponseSeconds": 48.5,
+  "outOfStockRate": 0.167,
+  "topOutOfStockVariants": [
+    {
+      "variantId": 12,
+      "productName": "Samba OG",
+      "size": "8",
+      "color": "Noir",
+      "variantSku": "AD-SAMBA-OG-8-BLK",
+      "count": 2
+    }
+  ]
+}
+```
+
+| Champ | Calcul |
+| --- | --- |
+| `totalTickets` | Tickets créés aujourd'hui |
+| `activeTickets` | Ceux dont le statut est actif (§2.5) |
+| `foundCount`, `completedCount`, `outOfStockCount`, `alternativeProposedCount`, `alternativeAcceptedCount`, `cancelledCount` | Tickets **actuellement** dans ce statut (un ticket `COMPLETED` ne compte plus dans `foundCount`) |
+| `avgResponseSeconds` | Moyenne de `resolvedAt - createdAt` des tickets résolus (annulés compris), arrondie à 1 décimale ; `null` si aucun |
+| `outOfStockRate` | `outOfStockCount / totalTickets`, arrondi à 3 décimales ; `0.0` sans ticket |
+| `topOutOfStockVariants` | 5 variantes au plus, par nombre de tickets `OUT_OF_STOCK` décroissant puis `variantId` croissant. Regroupement sur `requestedVariantId` |
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`.
+
+---
+
 ## 5. Contrat WebSocket STOMP
 
 ### 5.1 Connexion
@@ -695,7 +910,7 @@ Tous les messages ont la même enveloppe. `payload` reprend les objets REST (mê
 | `type` | Déclencheur | `payload` |
 | --- | --- | --- |
 | `TICKET_CREATED` | `POST /tickets` | objet ticket §4.5 |
-| `TICKET_UPDATED` | `found`, `out-of-stock`, `propose-alternative`, `alternative-response`, `complete` | objet ticket §4.5 |
+| `TICKET_UPDATED` | `found`, `out-of-stock`, `propose-alternative`, `alternative-response`, `complete`, `cancel` | objet ticket §4.5 |
 
 Exemple `TICKET_CREATED` :
 
@@ -819,3 +1034,34 @@ L'écran Associé retire immédiatement la variante des choix demandables. Le s�
 ### Statuts ENUM
 
 `PENDING` · `FOUND` · `OUT_OF_STOCK` · `ALTERNATIVE_PROPOSED` · `ALTERNATIVE_ACCEPTED` · `ALTERNATIVE_DECLINED` · `COMPLETED` · `CANCELLED`
+
+---
+
+## 7. Notifications Web Push
+
+Complément du WebSocket pour les appareils dont l'application est en arrière-plan. Envoi **après commit**, asynchrone et sans garantie : un échec n'affecte jamais la réponse REST.
+
+| Déclencheur | Destinataires | `title` | `body` | `url` |
+| --- | --- | --- | --- | --- |
+| `POST /tickets` | `RUNNER` du magasin | `Nouveau ticket #17` | `Air Max 90 · 8 · Noir (B-12)` | `/runner` |
+| `/found` | `ASSOCIATE` concernés | `Ticket #17 trouvé` | `Air Max 90 · 8 · Noir est prêt` | `/floor` |
+| `/out-of-stock` | `ASSOCIATE` concernés | `Ticket #17 en rupture` | `Air Max 90 · 8 · Noir est en rupture de stock` | `/floor` |
+| `/propose-alternative` | `ASSOCIATE` concernés | `Alternative proposée (#17)` | `Air Max 90 · 8.5 · Noir proposée` | `/floor` |
+
+- `ASSOCIATE` concernés : `subscriberName` égal à l'`associateName` du ticket (insensible à la casse), ou `null`.
+- `(locationCode)` est omis si l'emplacement est absent ou vide.
+- Après `ALTERNATIVE_ACCEPTED`, `/found` et `/out-of-stock` décrivent la variante alternative.
+- Un retry idempotent (§3.3) n'envoie rien.
+- Si le service push répond `404` ou `410`, l'abonnement est supprimé.
+
+Message reçu par le service worker :
+
+```json
+{
+  "title": "Nouveau ticket #17",
+  "body": "Air Max 90 · 8 · Noir (B-12)",
+  "url": "/runner",
+  "ticketId": 100,
+  "tag": "ticket-17"
+}
+```

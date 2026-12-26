@@ -10,6 +10,7 @@ import com.storerunner.repository.ProductVariantRepository;
 import com.storerunner.repository.StoreRepository;
 import com.storerunner.web.dto.AlternativesResponse;
 import com.storerunner.web.dto.ProductListResponse;
+import com.storerunner.web.dto.ProductLookupResponse;
 import com.storerunner.web.dto.ProductResponse;
 import com.storerunner.web.dto.StockUpdateRequest;
 import com.storerunner.web.dto.VariantResponse;
@@ -17,11 +18,12 @@ import java.time.Clock;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/** Catalogue, alternatives et stock (§4.2 à §4.4). */
+/** Catalogue, lookup, alternatives et stock (§4.2 à §4.4, §4.12). */
 @Service
 public class CatalogService {
 
@@ -65,6 +67,29 @@ public class CatalogService {
         String escaped = q.strip().toLowerCase(Locale.ROOT)
                 .replace("!", "!!").replace("%", "!%").replace("_", "!_");
         return "%" + escaped + "%";
+    }
+
+    /** Code scanné ou saisi : la variante exacte d'abord, sinon le produit. */
+    @Transactional(readOnly = true)
+    public ProductLookupResponse lookup(long storeId, String code) {
+        String wanted = code.strip();
+        if (wanted.isEmpty()) {
+            throw ApiException.validation("Paramètre requis : code.");
+        }
+        if (!stores.existsById(storeId)) {
+            throw ApiException.storeNotFound(storeId);
+        }
+        Optional<ProductVariant> variant =
+                variants.findFirstByProduct_StoreIdAndVariantSkuIgnoreCaseOrderByIdAsc(storeId, wanted);
+        Product product = variant.map(ProductVariant::getProduct)
+                .or(() -> products.findFirstByStoreIdAndSkuIgnoreCaseOrderByIdAsc(storeId, wanted))
+                .orElseThrow(() -> ApiException.productCodeNotFound(wanted));
+        List<VariantResponse> all = variants.findByProductIdIn(List.of(product.getId())).stream()
+                .sorted(SizeComparator.BY_SIZE_THEN_COLOR)
+                .map(VariantResponse::from)
+                .toList();
+        return new ProductLookupResponse(
+                ProductResponse.from(product, all), variant.map(ProductVariant::getId).orElse(null));
     }
 
     @Transactional(readOnly = true)

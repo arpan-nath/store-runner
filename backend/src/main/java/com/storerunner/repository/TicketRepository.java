@@ -20,6 +20,10 @@ public interface TicketRepository extends JpaRepository<Ticket, Long> {
 
     List<Ticket> findByStoreIdAndStatusInOrderByCreatedAtAscIdAsc(long storeId, Collection<TicketStatus> statuses);
 
+    /** Tickets créés dans [{@code from}, {@code to}[. */
+    @Query("select t from Ticket t where t.storeId = :storeId and t.createdAt >= :from and t.createdAt < :to")
+    List<Ticket> findCreatedBetween(long storeId, Instant from, Instant to);
+
     /** Relecture verrouillante : attend la fin du commit concurrent et lit l'état courant, pas un snapshot. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from Ticket t where t.id = :id")

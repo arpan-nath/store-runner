@@ -15,7 +15,8 @@ public enum TicketAction {
             TicketStatus.PENDING, TicketStatus.ALTERNATIVE_DECLINED),
     ACCEPT_ALTERNATIVE(TicketStatus.ALTERNATIVE_ACCEPTED, TicketStatus.ALTERNATIVE_PROPOSED),
     DECLINE_ALTERNATIVE(TicketStatus.ALTERNATIVE_DECLINED, TicketStatus.ALTERNATIVE_PROPOSED),
-    COMPLETE(TicketStatus.COMPLETED, TicketStatus.FOUND);
+    COMPLETE(TicketStatus.COMPLETED, TicketStatus.FOUND),
+    CANCEL(TicketStatus.CANCELLED, TicketStatus.PENDING);
 
     public enum Decision {
         APPLY,
@@ -46,6 +47,9 @@ public enum TicketAction {
     }
 
     public ApiException rejection(TicketStatus current) {
+        if (this == CANCEL) {
+            return ApiException.ticketConflict("Seul un ticket PENDING peut être annulé (statut " + current + ").");
+        }
         return current.isTerminal()
                 ? new ApiException(ErrorCode.TICKET_ALREADY_RESOLVED, "Le ticket est déjà clos (" + current + ").")
                 : new ApiException(ErrorCode.INVALID_TICKET_TRANSITION,

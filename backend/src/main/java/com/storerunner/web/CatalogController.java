@@ -3,6 +3,7 @@ package com.storerunner.web;
 import com.storerunner.service.CatalogService;
 import com.storerunner.web.dto.AlternativesResponse;
 import com.storerunner.web.dto.ProductListResponse;
+import com.storerunner.web.dto.ProductLookupResponse;
 import com.storerunner.web.dto.StockUpdateRequest;
 import com.storerunner.web.dto.VariantResponse;
 import jakarta.validation.Valid;
@@ -31,6 +32,11 @@ public class CatalogController {
             @RequestParam(required = false) String category,
             @RequestParam(defaultValue = "false") boolean inStockOnly) {
         return catalog.search(storeId, q, category, inStockOnly);
+    }
+
+    @GetMapping("/products/lookup")
+    ProductLookupResponse lookup(@RequestParam Long storeId, @RequestParam String code) {
+        return catalog.lookup(storeId, code);
     }
 
     @GetMapping("/products/{productId}/alternatives")

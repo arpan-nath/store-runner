@@ -2,6 +2,7 @@ package com.storerunner.web;
 
 import com.storerunner.service.TicketService;
 import com.storerunner.web.dto.AlternativeDecisionRequest;
+import com.storerunner.web.dto.CancelTicketRequest;
 import com.storerunner.web.dto.CompleteRequest;
 import com.storerunner.web.dto.CreateTicketRequest;
 import com.storerunner.web.dto.OutOfStockResponse;
@@ -59,6 +60,13 @@ public class TicketController {
     @PostMapping("/{ticketId}/alternative-response")
     TicketResponse respond(@PathVariable long ticketId, @Valid @RequestBody AlternativeDecisionRequest request) {
         return tickets.respondToAlternative(ticketId, request.accepted());
+    }
+
+    /** Le corps, facultatif, est seulement validé : le ticket garde l'associé qui l'a créé. */
+    @PostMapping("/{ticketId}/cancel")
+    TicketResponse cancel(
+            @PathVariable long ticketId, @Valid @RequestBody(required = false) CancelTicketRequest request) {
+        return tickets.cancel(ticketId);
     }
 
     @PostMapping("/{ticketId}/complete")

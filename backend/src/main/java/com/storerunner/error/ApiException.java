@@ -26,12 +26,20 @@ public class ApiException extends RuntimeException {
         return new ApiException(ErrorCode.PRODUCT_NOT_FOUND, "Produit " + id + " introuvable.");
     }
 
+    public static ApiException productCodeNotFound(String code) {
+        return new ApiException(ErrorCode.PRODUCT_NOT_FOUND, "Aucun produit pour le code " + code + ".");
+    }
+
     public static ApiException variantNotFound(long id) {
         return new ApiException(ErrorCode.VARIANT_NOT_FOUND, "Variante " + id + " introuvable.");
     }
 
     public static ApiException ticketNotFound(long id) {
         return new ApiException(ErrorCode.TICKET_NOT_FOUND, "Ticket " + id + " introuvable.");
+    }
+
+    public static ApiException ticketConflict(String message) {
+        return new ApiException(ErrorCode.TICKET_CONFLICT, message);
     }
 
     public static ApiException outOfStock(long variantId) {

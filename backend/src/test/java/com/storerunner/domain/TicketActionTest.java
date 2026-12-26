@@ -24,7 +24,8 @@ class TicketActionTest {
             TicketAction.PROPOSE_ALTERNATIVE, EnumSet.of(PENDING, ALTERNATIVE_DECLINED),
             TicketAction.ACCEPT_ALTERNATIVE, EnumSet.of(ALTERNATIVE_PROPOSED),
             TicketAction.DECLINE_ALTERNATIVE, EnumSet.of(ALTERNATIVE_PROPOSED),
-            TicketAction.COMPLETE, EnumSet.of(TicketStatus.FOUND));
+            TicketAction.COMPLETE, EnumSet.of(TicketStatus.FOUND),
+            TicketAction.CANCEL, EnumSet.of(PENDING));
 
     private static final Map<TicketAction, TicketStatus> TARGET = Map.of(
             TicketAction.FOUND, TicketStatus.FOUND,
@@ -32,7 +33,8 @@ class TicketActionTest {
             TicketAction.PROPOSE_ALTERNATIVE, ALTERNATIVE_PROPOSED,
             TicketAction.ACCEPT_ALTERNATIVE, ALTERNATIVE_ACCEPTED,
             TicketAction.DECLINE_ALTERNATIVE, ALTERNATIVE_DECLINED,
-            TicketAction.COMPLETE, COMPLETED);
+            TicketAction.COMPLETE, COMPLETED,
+            TicketAction.CANCEL, CANCELLED);
 
     static Stream<Arguments> matrix() {
         return Arrays.stream(TicketAction.values())
@@ -48,8 +50,9 @@ class TicketActionTest {
         } else if (from == TARGET.get(action)) {
             assertThat(action.decide(from)).isEqualTo(TicketAction.Decision.ALREADY_APPLIED);
         } else {
-            ErrorCode expected = EnumSet.of(TicketStatus.OUT_OF_STOCK, COMPLETED, CANCELLED).contains(from)
-                    ? ErrorCode.TICKET_ALREADY_RESOLVED
+            boolean terminal = EnumSet.of(TicketStatus.OUT_OF_STOCK, COMPLETED, CANCELLED).contains(from);
+            ErrorCode expected = action == TicketAction.CANCEL ? ErrorCode.TICKET_CONFLICT
+                    : terminal ? ErrorCode.TICKET_ALREADY_RESOLVED
                     : ErrorCode.INVALID_TICKET_TRANSITION;
             assertThatThrownBy(() -> action.decide(from))
                     .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo(expected));

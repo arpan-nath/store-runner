@@ -13,6 +13,7 @@ public enum ErrorCode {
     INVALID_TICKET_TRANSITION(HttpStatus.CONFLICT),
     ALTERNATIVE_INVALID(HttpStatus.CONFLICT),
     TICKET_ALREADY_RESOLVED(HttpStatus.CONFLICT),
+    TICKET_CONFLICT(HttpStatus.CONFLICT),
     INTERNAL_ERROR(HttpStatus.INTERNAL_SERVER_ERROR);
 
     private final HttpStatus status;
