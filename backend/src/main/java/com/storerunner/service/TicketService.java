@@ -179,8 +179,8 @@ public class TicketService {
         ProductVariant zeroed = loadVariant(ticket.getRequestedVariantId());
         if (ticket.getAlternativeVariantId() != null) {
             ProductVariant alternative = loadVariant(ticket.getAlternativeVariantId());
-            boolean requestedMatches = zeroed.getUpdatedAt().equals(ticket.getResolvedAt());
-            boolean alternativeMatches = alternative.getUpdatedAt().equals(ticket.getResolvedAt());
+            boolean requestedMatches = Objects.equals(zeroed.getUpdatedAt(), ticket.getResolvedAt());
+            boolean alternativeMatches = Objects.equals(alternative.getUpdatedAt(), ticket.getResolvedAt());
             boolean onlyAlternativeUnavailable = zeroed.isRequestable() && !alternative.isRequestable();
             if (!requestedMatches && (alternativeMatches || onlyAlternativeUnavailable)) {
                 zeroed = alternative;
@@ -277,6 +277,9 @@ public class TicketService {
     }
 
     private List<TicketResponse> toResponses(Collection<Ticket> source) {
+        if (source.isEmpty()) {
+            return List.of();
+        }
         Set<Long> variantIds = source.stream()
                 .flatMap(t -> Stream.of(t.getRequestedVariantId(), t.getAlternativeVariantId()))
                 .filter(Objects::nonNull)

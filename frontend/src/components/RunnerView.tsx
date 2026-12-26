@@ -47,10 +47,15 @@ function RunnerScreen() {
   const { name: runnerName, soundEnabled } = profile;
 
   useEffect(() => {
+    if (audioReady) return;
     const unlock = () => void unlockAudio().then(setAudioReady);
-    window.addEventListener("click", unlock);
-    return () => window.removeEventListener("click", unlock);
-  }, []);
+    window.addEventListener("pointerdown", unlock);
+    window.addEventListener("keydown", unlock);
+    return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, [audioReady]);
 
   useEffect(
     () =>

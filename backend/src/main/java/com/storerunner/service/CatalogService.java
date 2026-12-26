@@ -47,8 +47,10 @@ public class CatalogService {
         }
         String categoryFilter = category == null || category.isBlank() ? null : category;
         List<Product> found = products.search(storeId, likePattern(q), categoryFilter);
+        List<Long> productIds = found.stream().map(Product::getId).toList();
+        List<ProductVariant> loaded = productIds.isEmpty() ? List.of() : variants.findByProductIdIn(productIds);
         Map<Long, List<VariantResponse>> variantsByProduct =
-                variants.findByProductIdIn(found.stream().map(Product::getId).toList()).stream()
+                loaded.stream()
                         .filter(v -> !inStockOnly || v.isRequestable())
                         .sorted(SizeComparator.BY_SIZE_THEN_COLOR)
                         .map(VariantResponse::from)

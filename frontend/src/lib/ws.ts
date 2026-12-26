@@ -23,7 +23,7 @@ export interface RealtimeConnection {
   close: () => void;
 }
 
-function parseEnvelope<T extends TicketWsEvent | InventoryWsEvent>(
+export function parseEnvelope<T extends TicketWsEvent | InventoryWsEvent>(
   message: IMessage,
   storeId: number,
   types: readonly T["type"][],
