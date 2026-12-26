@@ -65,6 +65,13 @@ export function HomeView() {
           <span className="block text-lg font-bold">{t("quickStock")}</span>
           <span className="text-neutral-600">{t("quickStockHint")}</span>
         </Link>
+        <Link
+          href="/stats"
+          className="mt-3 block min-h-12 rounded-2xl border-2 border-neutral-300 bg-white p-5 hover:border-neutral-500"
+        >
+          <span className="block text-lg font-bold">{t("dayStats")}</span>
+          <span className="text-neutral-600">{t("dayStatsHint")}</span>
+        </Link>
       </section>
     </main>
   );

@@ -72,6 +72,7 @@ export type ApiErrorCode =
   | "INVALID_TICKET_TRANSITION"
   | "ALTERNATIVE_INVALID"
   | "TICKET_ALREADY_RESOLVED"
+  | "TICKET_CONFLICT"
   | "INTERNAL_ERROR";
 
 export interface ApiErrorResponse {
@@ -124,6 +125,56 @@ export interface CreateTicketRequest {
 export type PatchStockRequest =
   | { stockQuantity: number; isAvailable?: boolean }
   | { stockQuantity?: number; isAvailable: boolean };
+
+export interface ProductLookupResponse {
+  product: Product;
+  /** `null` quand le code désigne le modèle et non une taille / couleur précise. */
+  matchedVariantId: number | null;
+}
+
+export interface VapidPublicKeyResponse {
+  enabled: boolean;
+  publicKey: string | null;
+}
+
+export type PushRole = "RUNNER" | "ASSOCIATE";
+
+export interface PushSubscribeRequest {
+  storeId: number;
+  role: PushRole;
+  subscriberName?: string;
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
+export interface PushUnsubscribeRequest {
+  endpoint: string;
+}
+
+export interface TopOutOfStockVariant {
+  variantId: number;
+  productName: string;
+  size: string;
+  color: string;
+  variantSku: string;
+  count: number;
+}
+
+export interface DailyStatsResponse {
+  storeId: number;
+  date: string;
+  totalTickets: number;
+  activeTickets: number;
+  foundCount: number;
+  completedCount: number;
+  outOfStockCount: number;
+  alternativeProposedCount: number;
+  alternativeAcceptedCount: number;
+  cancelledCount: number;
+  avgResponseSeconds: number | null;
+  outOfStockRate: number;
+  topOutOfStockVariants: TopOutOfStockVariant[];
+}
 
 export interface WsEnvelope<T, K extends string = string> {
   type: K;

@@ -5,7 +5,15 @@ import { parseProfile, DEFAULT_PROFILE } from "@/lib/storage";
 
 const BASE = "http://localhost:8080/api/v1";
 
-function stubFetch(status: number, body: string) {
+const PUSH = {
+  storeId: 1,
+  role: "RUNNER" as const,
+  subscriberName: "Alex",
+  endpoint: "https://push.example.com/abc",
+  keys: { p256dh: "p", auth: "a" },
+};
+
+function stubFetch(status: number, body: string | null) {
   const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(new Response(body, { status })));
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
@@ -63,6 +71,30 @@ describe("REST client", () => {
       { accepted: false },
     ],
     ["complete", () => api.completeTicket(7), "POST", "/tickets/7/complete", {}],
+    [
+      "cancel",
+      () => api.cancelTicket(7, "Camille"),
+      "POST",
+      "/tickets/7/cancel",
+      { associateName: "Camille" },
+    ],
+    [
+      "lookup",
+      () => api.lookupProductByCode(1, "  NK AIR/90&8 "),
+      "GET",
+      "/products/lookup?storeId=1&code=NK%20AIR%2F90%268",
+      undefined,
+    ],
+    ["daily stats", () => api.getDailyStats(3), "GET", "/stores/3/stats/today", undefined],
+    ["VAPID key", () => api.getVapidPublicKey(), "GET", "/push/vapid-public-key", undefined],
+    ["push subscribe", () => api.subscribePush(PUSH), "POST", "/push/subscribe", PUSH],
+    [
+      "push unsubscribe",
+      () => api.unsubscribePush({ endpoint: PUSH.endpoint }),
+      "DELETE",
+      "/push/subscribe",
+      { endpoint: PUSH.endpoint },
+    ],
   ])("%s matches the contract", async (_name, call, method, path, body) => {
     const fetchMock = stubFetch(200, "{}");
     await call();
@@ -70,6 +102,29 @@ describe("REST client", () => {
     expect(url).toBe(`${BASE}${path}`);
     expect(init?.method).toBe(method);
     expect(init?.body).toBe(body && JSON.stringify(body));
+  });
+
+  it.each([
+    [204, null],
+    [200, ""],
+    [201, ""],
+  ])("accepts an empty %i response for push subscriptions", async (status, body) => {
+    stubFetch(status, body);
+    await expect(api.subscribePush(PUSH)).resolves.toBeUndefined();
+    await expect(api.unsubscribePush({ endpoint: PUSH.endpoint })).resolves.toBeUndefined();
+  });
+
+  it("still rejects an empty response where data is expected", async () => {
+    stubFetch(200, "");
+    await expect(api.getProducts(1)).rejects.toMatchObject({ code: "NETWORK_ERROR" });
+  });
+
+  it("recognizes TICKET_CONFLICT", async () => {
+    stubFetch(409, JSON.stringify({ code: "TICKET_CONFLICT", message: "x", timestamp: "t" }));
+    await expect(api.cancelTicket(7, "Camille")).rejects.toMatchObject({
+      code: "TICKET_CONFLICT",
+      status: 409,
+    });
   });
 
   it("exposes the API error code, message and timestamp", async () => {

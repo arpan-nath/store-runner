@@ -5,12 +5,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ActiveRequests } from "@/components/ActiveRequests";
 import { AlternativeBanner } from "@/components/AlternativeBanner";
 import { useApp, useRealtime } from "@/components/AppProviders";
-import { CatalogFilters, useCatalogFilter } from "@/components/CatalogFilters";
+import { CatalogFilters, useCatalogFilter, type CatalogFilter } from "@/components/CatalogFilters";
 import { IdentityGate } from "@/components/IdentityGate";
 import { ProductCard, type RequestState } from "@/components/ProductCard";
+import { PushToggleButton } from "@/components/PushToggleButton";
+import { ScannedProduct } from "@/components/ScannedProduct";
+import { ScannerModal } from "@/components/ScannerModal";
 import { Loading } from "@/components/ui";
 import { useAction } from "@/hooks/useAction";
-import { createTicket, respondToAlternative } from "@/lib/api";
+import {
+  ApiClientError,
+  cancelTicket,
+  createTicket,
+  lookupProductByCode,
+  respondToAlternative,
+} from "@/lib/api";
 import { STORE_ID } from "@/lib/config";
 import { formatTicketNumber, isVariantRequestable, resolveTicketVariant } from "@/lib/domain";
 import { zoneLabel } from "@/lib/i18n";
@@ -18,6 +27,22 @@ import type { Product, Ticket, Variant } from "@/types/api";
 
 /** La variante reste verrouillée un instant après l'envoi : un double tap ne crée pas de doublon. */
 const SENT_LOCK_MS = 1500;
+
+/** 409 à l'annulation : le ticket n'est plus `PENDING`, le runner est passé avant. */
+function isCancelConflict(error: unknown): boolean {
+  return (
+    error instanceof ApiClientError &&
+    error.status === 409 &&
+    (error.code === "TICKET_CONFLICT" ||
+      error.code === "INVALID_TICKET_TRANSITION" ||
+      error.code === "TICKET_ALREADY_RESOLVED")
+  );
+}
+
+interface ScanMatch {
+  productId: number;
+  matchedVariantId: number | null;
+}
 
 export function FloorView() {
   return (
@@ -28,11 +53,16 @@ export function FloorView() {
 }
 
 function FloorScreen() {
-  const { profile, locale, t, toast } = useApp();
-  const { tickets, products, loading, applyTicket, onTicketEvent } = useRealtime();
+  const { profile, locale, t, toast, toastError } = useApp();
+  const { tickets, products, loading, applyTicket, applyProduct, onTicketEvent } = useRealtime();
   const requests = useAction();
   const responses = useAction();
-  const filter = useCatalogFilter(products);
+  const cancellations = useAction();
+  const catalog = useCatalogFilter(products);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scan, setScan] = useState<ScanMatch | null>(null);
+  /** Incrémenté à la fermeture : une recherche abandonnée ne doit plus rien afficher. */
+  const scanSession = useRef(0);
   const [requestStates, setRequestStates] = useState<Record<number, RequestState>>({});
   const { name, zone } = profile;
   /** Dernier statut vu, y compris après disparition du ticket de la file active. */
@@ -119,26 +149,81 @@ function FloorScreen() {
       );
     });
 
+  const handleCancel = (ticket: Ticket) =>
+    void cancellations.run(
+      ticket.id,
+      async () => {
+        applyTicket(await cancelTicket(ticket.id, name));
+        toast("info", t("ticketCancelled", { number: formatTicketNumber(ticket.ticketNumber) }));
+      },
+      (error) => (isCancelConflict(error) ? t("cancelConflict") : null),
+    );
+
+  const closeScanner = useCallback(() => {
+    scanSession.current += 1;
+    setScannerOpen(false);
+  }, []);
+
+  const handleCode = async (code: string) => {
+    const session = scanSession.current;
+    try {
+      const { product, matchedVariantId } = await lookupProductByCode(STORE_ID, code);
+      if (session !== scanSession.current) return;
+      applyProduct(product);
+      catalog.setQuery("");
+      catalog.setCategory(null);
+      setScan({ productId: product.id, matchedVariantId });
+      closeScanner();
+    } catch (error) {
+      if (session !== scanSession.current) return;
+      if (error instanceof ApiClientError && error.code === "PRODUCT_NOT_FOUND") {
+        toast("error", t("itemNotFound"));
+      } else {
+        toastError(error);
+      }
+    }
+  };
+
+  // Une nouvelle recherche manuelle remplace le résultat du scan.
+  const filter: CatalogFilter = {
+    ...catalog,
+    setQuery: (query) => {
+      setScan(null);
+      catalog.setQuery(query);
+    },
+    setCategory: (category) => {
+      setScan(null);
+      catalog.setCategory(category);
+    },
+  };
+  const scannedProduct = scan && products.find((p) => p.id === scan.productId);
+  const listed = scannedProduct
+    ? filter.filtered.filter((p) => p.id !== scannedProduct.id)
+    : filter.filtered;
+
   const proposals = tickets.filter(
     (x) => x.status === "ALTERNATIVE_PROPOSED" && x.associateName === name,
   );
 
   return (
     <main className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-3 py-3 pb-28 sm:px-4">
-      <Link
-        href="/"
-        className="flex min-h-12 items-center justify-between rounded-xl bg-white px-4 font-semibold"
-      >
-        <span>
-          {name}, {zoneLabel(locale, zone)}
-        </span>
-        <span className="text-sm text-blue-700 underline underline-offset-4">
-          {t("editIdentity")}
-        </span>
-      </Link>
+      <div className="flex flex-wrap items-center gap-2">
+        <Link
+          href="/"
+          className="flex min-h-12 flex-1 items-center justify-between gap-3 rounded-xl bg-white px-4 font-semibold"
+        >
+          <span>
+            {name}, {zoneLabel(locale, zone)}
+          </span>
+          <span className="text-sm text-blue-700 underline underline-offset-4">
+            {t("editIdentity")}
+          </span>
+        </Link>
+        <PushToggleButton role="ASSOCIATE" subscriberName={name || undefined} />
+      </div>
 
       {proposals.length > 0 && (
-        <div className="sticky top-[calc(6rem+env(safe-area-inset-top))] z-20 flex max-h-[65dvh] flex-col gap-3 overflow-y-auto rounded-2xl sm:top-[calc(3rem+env(safe-area-inset-top))]">
+        <div className="sticky top-[calc(6rem+env(safe-area-inset-top))] z-20 flex max-h-[65dvh] flex-col gap-3 overflow-y-auto rounded-2xl md:top-[calc(3rem+env(safe-area-inset-top))]">
           {proposals.map((ticket) => (
             <AlternativeBanner
               key={ticket.id}
@@ -150,18 +235,35 @@ function FloorScreen() {
         </div>
       )}
 
-      <ActiveRequests tickets={tickets} associateName={name} />
-      <CatalogFilters filter={filter} />
+      <ActiveRequests
+        tickets={tickets}
+        associateName={name}
+        isCancelling={cancellations.isBusy}
+        onCancel={handleCancel}
+      />
+      <CatalogFilters filter={filter} onScan={() => setScannerOpen(true)} />
+
+      {scan && scannedProduct && (
+        <ScannedProduct
+          scan={scan}
+          product={scannedProduct}
+          requestStates={requestStates}
+          onRequest={handleRequest}
+          onClose={() => setScan(null)}
+        />
+      )}
 
       {loading && products.length === 0 ? (
         <Loading />
-      ) : filter.filtered.length === 0 ? (
-        <p className="py-10 text-center text-neutral-600">
-          {t(products.length === 0 ? "emptyCatalog" : "noProducts")}
-        </p>
+      ) : listed.length === 0 ? (
+        !scannedProduct && (
+          <p className="py-10 text-center text-neutral-600">
+            {t(products.length === 0 ? "emptyCatalog" : "noProducts")}
+          </p>
+        )
       ) : (
         <div className="flex flex-col gap-3">
-          {filter.filtered.map((product) => (
+          {listed.map((product) => (
             <ProductCard
               key={product.id}
               product={product}
@@ -171,6 +273,8 @@ function FloorScreen() {
           ))}
         </div>
       )}
+
+      {scannerOpen && <ScannerModal onCode={handleCode} onClose={closeScanner} />}
     </main>
   );
 }

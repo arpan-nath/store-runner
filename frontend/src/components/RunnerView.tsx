@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlternativeDrawer } from "@/components/AlternativeDrawer";
 import { useApp, useRealtime } from "@/components/AppProviders";
 import { IdentityGate } from "@/components/IdentityGate";
+import { PushToggleButton } from "@/components/PushToggleButton";
 import { TicketCard, type RunnerAction } from "@/components/TicketCard";
 import { Loading } from "@/components/ui";
 import { useAction } from "@/hooks/useAction";
@@ -126,7 +127,8 @@ function RunnerScreen() {
           {t("activeTickets", { n: tickets.length })}
         </p>
         <p className="text-sm font-medium text-neutral-300">{connectionLabel(locale, connection)}</p>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <PushToggleButton role="RUNNER" subscriberName={runnerName || undefined} dark />
           <Link
             href="/"
             className="flex min-h-12 items-center rounded-xl bg-neutral-700 px-4 font-semibold"

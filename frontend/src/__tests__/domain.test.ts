@@ -4,6 +4,10 @@ import {
   applyInventoryUpdate,
   elapsedLevel,
   filterProducts,
+  formatDay,
+  formatOutOfStockRate,
+  formatResponseDuration,
+  upsertProduct,
   formatElapsed,
   formatTicketNumber,
   handoverTarget,
@@ -203,5 +207,45 @@ describe("catalogue", () => {
       sortVariants(list.map((size, id) => makeVariant({ id, size }))).map((v) => v.size);
     expect(sizes(["10", "8", "7.5", "8.5"])).toEqual(["7.5", "8", "8.5", "10"]);
     expect(sizes(["XL", "S", "M"])).toEqual(["S", "M", "XL"]);
+  });
+});
+
+describe("daily stats formatting", () => {
+  it.each([
+    [null, "—"],
+    [0, "0s"],
+    [48, "48s"],
+    [59.6, "1m 00s"],
+    [72, "1m 12s"],
+  ])("formats a %s second average as %s", (seconds, expected) => {
+    expect(formatResponseDuration(seconds)).toBe(expected);
+  });
+
+  it.each([
+    [0.25, 8, "25%"],
+    [0.125, 8, "12.5%"],
+    [1, 3, "100%"],
+    [33.333, 3, "33.3%"],
+    [0.07, 100, "7%"],
+    [0.5, 0, "0%"],
+  ])("formats rate %s over %s tickets as %s", (rate, total, expected) => {
+    expect(formatOutOfStockRate(rate, total)).toBe(expected);
+  });
+
+  it("formats the store day and tolerates an unreadable date", () => {
+    expect(formatDay("2026-12-26", "fr")).toBe("26 décembre 2026");
+    expect(formatDay("?", "fr")).toBe("?");
+  });
+});
+
+describe("upsertProduct", () => {
+  it("adds an unknown product and keeps fresher known variants", () => {
+    const known = makeProduct({
+      variants: [makeVariant({ stockQuantity: 0, updatedAt: "2026-12-27T00:00:00.000Z" })],
+    });
+    expect(upsertProduct([], known)).toEqual([known]);
+    const [merged] = upsertProduct([known], makeProduct());
+    expect(merged?.variants).toHaveLength(4);
+    expect(merged?.variants[0]?.stockQuantity).toBe(0);
   });
 });

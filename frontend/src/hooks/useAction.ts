@@ -9,17 +9,26 @@ export interface ActionRunner {
    * Exécute une seule action à la fois par clé (anti double-tap). En cas d'échec :
    * message à l'écran et resynchronisation, car l'état affiché n'est plus fiable.
    */
-  run: (key: number, action: () => Promise<void>) => Promise<boolean>;
+  run: (
+    key: number,
+    action: () => Promise<void>,
+    /** Message propre à l'action ; `null` laisse le message d'erreur générique. */
+    describeError?: (error: unknown) => string | null,
+  ) => Promise<boolean>;
 }
 
 export function useAction(): ActionRunner {
-  const { toastError } = useApp();
+  const { toast, toastError } = useApp();
   const { resync } = useRealtime();
   const inFlight = useRef(new Set<number>());
   const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
 
   const run = useCallback(
-    async (key: number, action: () => Promise<void>) => {
+    async (
+      key: number,
+      action: () => Promise<void>,
+      describeError?: (error: unknown) => string | null,
+    ) => {
       if (inFlight.current.has(key)) return false;
       inFlight.current.add(key);
       setBusy(new Set(inFlight.current));
@@ -27,7 +36,9 @@ export function useAction(): ActionRunner {
         await action();
         return true;
       } catch (error) {
-        toastError(error);
+        const message = describeError?.(error);
+        if (message) toast("error", message);
+        else toastError(error);
         void resync();
         return false;
       } finally {
@@ -35,7 +46,7 @@ export function useAction(): ActionRunner {
         setBusy(new Set(inFlight.current));
       }
     },
-    [resync, toastError],
+    [resync, toast, toastError],
   );
 
   const isBusy = useCallback((key: number) => busy.has(key), [busy]);

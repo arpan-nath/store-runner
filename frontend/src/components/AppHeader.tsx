@@ -11,6 +11,7 @@ const ROUTES: { href: string; label: MessageKey }[] = [
   { href: "/floor", label: "navFloor" },
   { href: "/runner", label: "navRunner" },
   { href: "/stock", label: "navStock" },
+  { href: "/stats", label: "navStats" },
 ];
 
 const DOT: Record<ConnectionStatus, string> = {
@@ -32,7 +33,7 @@ export function AppHeader() {
           Store Runner
         </Link>
 
-        <div className="ml-auto flex items-center gap-1 sm:order-3">
+        <div className="ml-auto flex items-center gap-1 md:order-3">
           <span
             data-testid="connection-status"
             data-status={connection}
@@ -75,7 +76,7 @@ export function AppHeader() {
 
         <nav
           aria-label={t("navLabel")}
-          className="grid w-full grid-cols-4 sm:order-2 sm:flex sm:w-auto"
+          className="grid w-full grid-cols-5 md:order-2 md:flex md:w-auto"
         >
           {ROUTES.map(({ href, label }) => {
             const active = pathname === href;
@@ -84,7 +85,7 @@ export function AppHeader() {
                 key={href}
                 href={href}
                 aria-current={active ? "page" : undefined}
-                className={`flex min-h-12 items-center justify-center border-b-4 px-3 text-sm font-semibold ${
+                className={`flex min-h-12 items-center justify-center border-b-4 px-1 text-sm md:px-3 font-semibold ${
                   active
                     ? "border-blue-500 text-white"
                     : "border-transparent text-neutral-400 hover:text-white"

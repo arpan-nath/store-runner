@@ -4,14 +4,19 @@ import type {
   ApiErrorCode,
   ApiErrorResponse,
   CreateTicketRequest,
+  DailyStatsResponse,
   HealthResponse,
   OutOfStockResponse,
   PatchStockRequest,
+  ProductLookupResponse,
   ProductsQuery,
   ProductsResponse,
+  PushSubscribeRequest,
+  PushUnsubscribeRequest,
   Ticket,
   TicketsResponse,
   TicketStatus,
+  VapidPublicKeyResponse,
   Variant,
 } from "@/types/api";
 
@@ -30,6 +35,7 @@ const API_ERROR_CODES: Record<ApiErrorCode, true> = {
   INVALID_TICKET_TRANSITION: true,
   ALTERNATIVE_INVALID: true,
   TICKET_ALREADY_RESOLVED: true,
+  TICKET_CONFLICT: true,
   INTERNAL_ERROR: true,
 };
 
@@ -70,9 +76,14 @@ function buildUrl(path: string, query: Record<string, QueryValue> = {}): string 
 }
 
 async function request<T>(
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
-  options: { query?: Record<string, QueryValue>; body?: object } = {},
+  options: {
+    query?: Record<string, QueryValue>;
+    body?: object;
+    /** Réponse sans contenu attendue (204, ou 2xx au corps vide). */
+    allowEmpty?: boolean;
+  } = {},
 ): Promise<T> {
   let response: Response;
   let payload: unknown;
@@ -86,7 +97,8 @@ async function request<T>(
         : { Accept: "application/json" },
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
-    payload = await response.json();
+    const text = await response.text();
+    payload = options.allowEmpty && text.trim() === "" ? undefined : JSON.parse(text);
   } catch (cause) {
     throw new ApiClientError(0, {
       code: "NETWORK_ERROR",
@@ -172,4 +184,34 @@ export function completeTicket(ticketId: number, runnerName?: string): Promise<T
   return request("POST", `/tickets/${ticketId}/complete`, {
     body: runnerName ? { runnerName } : {},
   });
+}
+
+export function cancelTicket(ticketId: number, associateName: string): Promise<Ticket> {
+  return request("POST", `/tickets/${ticketId}/cancel`, { body: { associateName } });
+}
+
+export function lookupProductByCode(
+  storeId: number,
+  code: string,
+): Promise<ProductLookupResponse> {
+  return request(
+    "GET",
+    `/products/lookup?storeId=${storeId}&code=${encodeURIComponent(code.trim())}`,
+  );
+}
+
+export function getDailyStats(storeId: number): Promise<DailyStatsResponse> {
+  return request("GET", `/stores/${storeId}/stats/today`);
+}
+
+export function getVapidPublicKey(): Promise<VapidPublicKeyResponse> {
+  return request("GET", "/push/vapid-public-key");
+}
+
+export function subscribePush(body: PushSubscribeRequest): Promise<void> {
+  return request("POST", "/push/subscribe", { body, allowEmpty: true });
+}
+
+export function unsubscribePush(body: PushUnsubscribeRequest): Promise<void> {
+  return request("DELETE", "/push/subscribe", { body, allowEmpty: true });
 }
