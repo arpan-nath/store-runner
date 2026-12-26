@@ -129,6 +129,23 @@ describe("other statuses", () => {
     const card = await screen.findByRole("article", { name: "#017" });
     expect(within(card).queryAllByRole("button")).toHaveLength(0);
   });
+
+  it("marks the requested item as found after a declined alternative", async () => {
+    vi.mocked(markTicketFound).mockResolvedValue(
+      makeProposal({ status: "FOUND", updatedAt: LATER }),
+    );
+    renderApp(<RunnerView />, {
+      ...pending,
+      tickets: [makeProposal({ status: "ALTERNATIVE_DECLINED" })],
+    });
+    const card = await screen.findByRole("article", { name: "#017" });
+    expect(within(card).getByText("Taille 8, Noir")).toBeInTheDocument();
+    expect(within(card).getByText("Alternative refusée (7.5, Noir)")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Proposer une alternative" })).toBeEnabled();
+    await userEvent.click(within(card).getByRole("button", { name: "J'ai l'item" }));
+    expect(markTicketFound).toHaveBeenCalledExactlyOnceWith(100, "Camille");
+    expect(await button("Livré")).toBeInTheDocument();
+  });
 });
 
 describe("queue", () => {

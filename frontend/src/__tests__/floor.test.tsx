@@ -137,6 +137,28 @@ describe("alternative proposed", () => {
       ),
     );
     expect(await screen.findByText(/#017 : article introuvable/)).toBeInTheDocument();
+    expect(screen.getByText(/Air Max 90, 8, Noir/)).toBeInTheDocument();
     expect(screen.queryByText("#017")).not.toBeInTheDocument();
+  });
+
+  it("names the accepted alternative when that variant goes out of stock", async () => {
+    const { socket } = renderApp(<FloorView />, {
+      ...catalogue,
+      tickets: [makeProposal({ status: "ALTERNATIVE_ACCEPTED" })],
+    });
+    await screen.findByText("#017");
+    act(() =>
+      socket.onTicket(
+        "TICKET_UPDATED",
+        makeProposal({
+          status: "OUT_OF_STOCK",
+          updatedAt: "2026-12-26T02:15:00.000Z",
+        }),
+      ),
+    );
+    expect(
+      await screen.findByText("#017 : article introuvable en réserve (Air Max 90, 7.5, Noir)"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Air Max 90, 8, Noir/)).not.toBeInTheDocument();
   });
 });

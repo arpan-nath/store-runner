@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActiveRequests } from "@/components/ActiveRequests";
 import { AlternativeBanner } from "@/components/AlternativeBanner";
 import { useApp, useRealtime } from "@/components/AppProviders";
@@ -35,6 +35,21 @@ function FloorScreen() {
   const filter = useCatalogFilter(products);
   const [requestStates, setRequestStates] = useState<Record<number, RequestState>>({});
   const { name, zone } = profile;
+  /** Dernier statut vu, y compris après disparition du ticket de la file active. */
+  const lastStatusById = useRef(new Map<number, Ticket["status"]>());
+  const sentLockTimers = useRef(new Map<number, number>());
+
+  useEffect(() => {
+    for (const ticket of tickets) lastStatusById.current.set(ticket.id, ticket.status);
+  }, [tickets]);
+
+  useEffect(
+    () => () => {
+      for (const id of sentLockTimers.current.values()) window.clearTimeout(id);
+      sentLockTimers.current.clear();
+    },
+    [],
+  );
 
   useEffect(
     () =>
@@ -43,10 +58,13 @@ function FloorScreen() {
         const number = formatTicketNumber(ticket.ticketNumber);
         if (ticket.status === "FOUND") toast("success", t("ticketFoundToast", { number }));
         if (ticket.status === "OUT_OF_STOCK") {
-          const item = resolveTicketVariant(ticket, "requested", products);
+          const previous = lastStatusById.current.get(ticket.id);
+          const which = previous === "ALTERNATIVE_ACCEPTED" ? "alternative" : "requested";
+          const item = resolveTicketVariant(ticket, which, products);
           const label = item ? `${item.product.name}, ${item.size}, ${item.color}` : "?";
           toast("error", t("ticketOutToast", { number, item: label }));
         }
+        lastStatusById.current.set(ticket.id, ticket.status);
       }),
     [name, onTicketEvent, products, t, toast],
   );
@@ -79,7 +97,13 @@ function FloorScreen() {
         return;
       }
       setState("sent");
-      window.setTimeout(() => setState(null), SENT_LOCK_MS);
+      const previousTimer = sentLockTimers.current.get(variant.id);
+      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
+      const timer = window.setTimeout(() => {
+        sentLockTimers.current.delete(variant.id);
+        setState(null);
+      }, SENT_LOCK_MS);
+      sentLockTimers.current.set(variant.id, timer);
     },
     [applyTicket, name, runRequest, t, toast, zone],
   );

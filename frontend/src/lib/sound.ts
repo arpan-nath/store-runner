@@ -4,8 +4,13 @@ let context: AudioContext | null = null;
 
 function getContext(): AudioContext | null {
   if (typeof window === "undefined" || typeof window.AudioContext === "undefined") return null;
-  context ??= new window.AudioContext();
-  return context;
+  if (context) return context;
+  try {
+    context = new window.AudioContext();
+    return context;
+  } catch {
+    return null;
+  }
 }
 
 /** À appeler depuis un geste utilisateur : les navigateurs bloquent l'audio avant. */
@@ -42,10 +47,14 @@ let lastChimeAt = Number.NEGATIVE_INFINITY;
 
 /** Sans effet tant que l'audio n'est pas débloqué. Une rafale ne sonne qu'une fois. */
 export function playChime(): void {
-  if (!context || !isAudioUnlocked()) return;
-  const now = context.currentTime;
-  if (now - lastChimeAt < MIN_GAP_SECONDS) return;
-  lastChimeAt = now;
-  playTone(context, 880, now, 0.35);
-  playTone(context, 1318.5, now + 0.18, 0.55);
+  try {
+    if (!context || !isAudioUnlocked()) return;
+    const now = context.currentTime;
+    if (now - lastChimeAt < MIN_GAP_SECONDS) return;
+    lastChimeAt = now;
+    playTone(context, 880, now, 0.35);
+    playTone(context, 1318.5, now + 0.18, 0.55);
+  } catch {
+    // Un navigateur peut encore bloquer l'audio après le déverrouillage.
+  }
 }

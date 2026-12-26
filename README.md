@@ -64,7 +64,7 @@ Les tests ciblent d'abord les règles qui cassent le plancher si elles dérivent
 - allocation concurrente de `ticketNumber`
 - sélection d'alternatives : même produit, variante distincte, stock disponible, tri naturel des tailles
 
-Le Backend vise `mvn test`. Le Frontend vise `npm run lint`, `npm run typecheck` et `npm run build`.
+Le Backend vise `mvn test`. Le Frontend vise `npm test`, `npm run lint`, `npm run typecheck` et `npm run build`.
 
 ## CI
 
@@ -73,7 +73,7 @@ Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) tourne sur ch
 | Job | Quand il s'active | Commandes |
 | --- | --- | --- |
 | `backend-ci` | `backend/pom.xml` présent | Java 21 · `mvn test` |
-| `frontend-ci` | `frontend/package.json` présent | Node 20 · `npm ci` · lint · typecheck · build |
+| `frontend-ci` | `frontend/package.json` présent | Node 20 · `npm ci` · lint · typecheck · test · build |
 
 ## Démarrage (après ajout des apps)
 

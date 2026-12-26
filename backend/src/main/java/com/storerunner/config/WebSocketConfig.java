@@ -1,5 +1,7 @@
 package com.storerunner.config;
 
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
@@ -21,9 +23,23 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private static final long[] HEARTBEAT = {10000, 10000};
 
     private final CorsProperties cors;
+    private final ThreadPoolTaskScheduler heartbeatScheduler;
 
-    public WebSocketConfig(CorsProperties cors) {
+    public WebSocketConfig(
+            CorsProperties cors,
+            @Qualifier("websocketHeartbeatScheduler") ThreadPoolTaskScheduler heartbeatScheduler) {
         this.cors = cors;
+        this.heartbeatScheduler = heartbeatScheduler;
+    }
+
+    /** Bean Spring : le contexte appelle {@code shutdown()} à l'arrêt, sans thread heartbeat orphelin. */
+    @Bean
+    static ThreadPoolTaskScheduler websocketHeartbeatScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.setThreadNamePrefix("ws-heartbeat-");
+        scheduler.setDaemon(true);
+        return scheduler;
     }
 
     @Override
@@ -34,13 +50,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     @Override
     public void configureMessageBroker(MessageBrokerRegistry registry) {
-        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("ws-heartbeat-");
-        scheduler.setDaemon(true);
-        scheduler.initialize();
-
-        registry.enableSimpleBroker("/topic").setHeartbeatValue(HEARTBEAT).setTaskScheduler(scheduler);
+        registry.enableSimpleBroker("/topic")
+                .setHeartbeatValue(HEARTBEAT)
+                .setTaskScheduler(heartbeatScheduler);
         // Sans cela, le pool d'envoi peut livrer INVENTORY_UPDATED avant TICKET_UPDATED (§5.5).
         registry.setPreservePublishOrder(true);
     }
