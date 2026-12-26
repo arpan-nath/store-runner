@@ -34,6 +34,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     updateProduct: vi.fn(),
     createVariant: vi.fn(),
     updateVariant: vi.fn(),
+    importInventory: vi.fn(),
   };
 });
 

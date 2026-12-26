@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { CsvImportWizard } from "@/components/admin/CsvImportWizard";
 import { ProductForm, VariantForm } from "@/components/admin/CatalogForms";
 import { LoadFailure, secondaryButton } from "@/components/admin/fields";
 import { useApp, useRealtime } from "@/components/AppProviders";
@@ -15,6 +16,7 @@ export function CatalogPanel() {
   const { products, loading, syncFailed, resync } = useRealtime();
   const filter = useCatalogFilter(products);
   const [adding, setAdding] = useState(false);
+  const [importing, setImporting] = useState(false);
   const empty = products.length === 0;
 
   return (
@@ -34,6 +36,13 @@ export function CatalogPanel() {
           className="min-h-13 rounded-xl bg-blue-700 px-4 font-bold text-white hover:bg-blue-800"
         >
           {t("productAdd")}
+        </button>
+      )}
+      {importing ? (
+        <CsvImportWizard onImported={() => void resync()} onClose={() => setImporting(false)} />
+      ) : (
+        <button type="button" onClick={() => setImporting(true)} className={secondaryButton}>
+          {t("csvImport")}
         </button>
       )}
       <CatalogFilters filter={filter} />

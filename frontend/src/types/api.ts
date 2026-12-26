@@ -268,6 +268,46 @@ export interface CreateProductRequest {
 
 export type UpdateProductRequest = Partial<Omit<CreateProductRequest, "variants">>;
 
+export type InventoryImportMode = "UPSERT" | "STOCK_ONLY";
+
+export interface InventoryImportItem {
+  sku?: string;
+  name?: string;
+  brand?: string;
+  category?: string;
+  variantSku: string;
+  size?: string;
+  color?: string;
+  stockQuantity: number;
+  locationCode?: string | null;
+  imageUrl?: string | null;
+}
+
+export interface InventoryImportRequest {
+  mode: InventoryImportMode;
+  dryRun: boolean;
+  items: InventoryImportItem[];
+}
+
+export interface InventoryImportRowError {
+  row: number;
+  variantSku: string;
+  code: string;
+  message: string;
+}
+
+export interface InventoryImportResponse {
+  applied: boolean;
+  dryRun: boolean;
+  mode: InventoryImportMode;
+  totalRows: number;
+  productsCreated: number;
+  variantsCreated: number;
+  variantsUpdated: number;
+  skipped: number;
+  errors: InventoryImportRowError[];
+}
+
 export interface WsEnvelope<T, K extends string = string> {
   type: K;
   storeId: number;
