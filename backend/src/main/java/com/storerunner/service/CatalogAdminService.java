@@ -167,7 +167,8 @@ public class CatalogAdminService {
 
     // --- unicité ---
 
-    private <T> T underStoreLock(long storeId, Supplier<T> change) {
+    /** Transaction sous le verrou du magasin ; une contrainte d'unicité violée devient un {@code 409}. */
+    <T> T underStoreLock(long storeId, Supplier<T> change) {
         try {
             return transaction.execute(status -> {
                 stores.findByIdForUpdate(storeId).orElseThrow(() -> ApiException.storeNotFound(storeId));

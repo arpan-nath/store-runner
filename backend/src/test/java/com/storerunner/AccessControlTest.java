@@ -57,7 +57,9 @@ class AccessControlTest extends IntegrationTest {
         PRODUCT_PATCH("PATCH", "/admin/products/{p}", "{\"name\":\"Renomme\"}", 200),
         VARIANT_CREATE("POST", "/admin/products/{p}/variants",
                 "{\"variantSku\":\"N-1-8\",\"size\":\"12\",\"color\":\"Vert\",\"stockQuantity\":1}", 201),
-        VARIANT_PATCH("PATCH", "/admin/variants/{v}", "{\"color\":\"Rouge\"}", 200);
+        VARIANT_PATCH("PATCH", "/admin/variants/{v}", "{\"color\":\"Rouge\"}", 200),
+        INVENTORY_IMPORT("POST", "/admin/inventory/import",
+                "{\"mode\":\"STOCK_ONLY\",\"items\":[{\"variantSku\":\"N-1-8\",\"stockQuantity\":1}]}", 200);
 
         final HttpMethod method;
         final String path;
@@ -80,7 +82,7 @@ class AccessControlTest extends IntegrationTest {
 
         /** Endpoints dont la requête désigne un magasin, directement ou par une entité. */
         boolean targetsAStore() {
-            return !EnumSet.of(ME, VAPID, STAFF_LIST, STAFF_CREATE, PRODUCT_CREATE).contains(this);
+            return !EnumSet.of(ME, VAPID, STAFF_LIST, STAFF_CREATE, PRODUCT_CREATE, INVENTORY_IMPORT).contains(this);
         }
     }
 
