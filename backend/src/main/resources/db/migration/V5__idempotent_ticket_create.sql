@@ -28,3 +28,6 @@ ALTER TABLE tickets ADD COLUMN IF NOT EXISTS client_request_id VARCHAR(36) NULL
 /*!80000 SET @v5_ignored = ' */
 ALTER TABLE tickets ADD CONSTRAINT IF NOT EXISTS uk_tickets_store_client_request UNIQUE (store_id, client_request_id)
 /*!80000 ' */;
+
+-- PREUVE NEGATIVE TEMPORAIRE : erreur SQL visible seulement par MySQL.
+/*!80000 SELECT * FROM v5_table_inexistante_preuve */ ;
