@@ -14,6 +14,7 @@ import com.storerunner.realtime.StoreEventPublisher;
 import com.storerunner.repository.ProductVariantRepository;
 import com.storerunner.repository.StoreRepository;
 import com.storerunner.repository.TicketRepository;
+import com.storerunner.repository.UniqueConstraints;
 import com.storerunner.web.dto.CreateTicketRequest;
 import com.storerunner.web.dto.OutOfStockResponse;
 import com.storerunner.web.dto.TicketListResponse;
@@ -25,9 +26,9 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -47,7 +48,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class TicketService {
 
     private static final String ACTIVE = "ACTIVE";
-    private static final int MAX_NUMBER_ATTEMPTS = 5;
+    private static final int MAX_CREATE_ATTEMPTS = 5;
 
     private final StoreAccess access;
     private final StoreRepository stores;
@@ -96,37 +97,66 @@ public class TicketService {
 
     // --- création ---
 
-    /** Chaque tentative a sa propre transaction : une violation d'unicité condamne la transaction en cours. */
-    public TicketResponse create(AuthenticatedStaff staff, CreateTicketRequest request) {
+    /** {@code replayed} : la demande avait déjà été acceptée, {@code ticket} est l'état actuel de son ticket. */
+    public record Creation(TicketResponse ticket, boolean replayed) {}
+
+    /**
+     * Chaque tentative a sa propre transaction : une violation d'unicité condamne la transaction en cours.
+     * Si elle porte sur la clé d'idempotence, la tentative suivante trouve le ticket du gagnant.
+     */
+    public Creation create(AuthenticatedStaff staff, CreateTicketRequest request) {
         access.requireStore(staff, request.storeId());
         for (int attempt = 1; ; attempt++) {
             try {
                 return transaction.execute(status -> createOnce(staff, request));
             } catch (DataIntegrityViolationException e) {
-                if (attempt == MAX_NUMBER_ATTEMPTS || !isTicketNumberCollision(e)) {
+                if (attempt == MAX_CREATE_ATTEMPTS || !(isTicketNumberCollision(e) || isClientRequestCollision(e))) {
                     throw e;
                 }
             }
         }
     }
 
-    private TicketResponse createOnce(AuthenticatedStaff staff, CreateTicketRequest request) {
+    /**
+     * La recherche du rejeu vient après le verrou du magasin, pour voir le commit d'un envoi simultané, et
+     * avant la variante : une demande déjà acceptée ne repasse pas le garde-fou stock.
+     */
+    private Creation createOnce(AuthenticatedStaff staff, CreateTicketRequest request) {
         long storeId = request.storeId();
+        String associateName = staff.nameUnless(request.associateName());
+        String clientRequestId = request.normalizedClientRequestId();
         stores.findByIdForUpdate(storeId).orElseThrow(() -> ApiException.storeNotFound(storeId));
+        if (clientRequestId != null) {
+            Optional<Ticket> existing = tickets.findByStoreIdAndClientRequestId(storeId, clientRequestId);
+            if (existing.isPresent()) {
+                return replayedCreation(existing.get(), request, associateName);
+            }
+        }
         ProductVariant variant = lockVariantOfStore(request.requestedVariantId(), storeId);
         requireRequestable(variant);
 
         Ticket ticket = tickets.saveAndFlush(new Ticket(storeId, numbers.next(storeId), variant.getId(),
-                staff.nameUnless(request.associateName()), request.zoneLabel(), clock.instant()));
+                associateName, request.zoneLabel(), clientRequestId, clock.instant()));
         TicketResponse response = toResponse(ticket);
         events.ticketCreated(response);
         push.ticketCreated(response);
-        return response;
+        return new Creation(response, false);
+    }
+
+    private Creation replayedCreation(Ticket existing, CreateTicketRequest request, String associateName) {
+        if (!existing.hasSameRequest(request.requestedVariantId(), associateName, request.zoneLabel())) {
+            throw new ApiException(ErrorCode.IDEMPOTENCY_KEY_REUSED,
+                    "Ce clientRequestId a déjà servi pour une demande différente.");
+        }
+        return new Creation(toResponse(existing), true);
     }
 
     private static boolean isTicketNumberCollision(DataIntegrityViolationException e) {
-        String cause = String.valueOf(e.getMostSpecificCause().getMessage());
-        return cause.toLowerCase(Locale.ROOT).contains("uk_tickets_store_number");
+        return UniqueConstraints.isViolated(e, "uk_tickets_store_number");
+    }
+
+    private static boolean isClientRequestCollision(DataIntegrityViolationException e) {
+        return UniqueConstraints.isViolated(e, "uk_tickets_store_client_request");
     }
 
     // --- actions ---

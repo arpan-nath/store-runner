@@ -37,19 +37,28 @@ public class Ticket {
     private Instant createdAt;
     private Instant updatedAt;
     private Instant resolvedAt;
+    private String clientRequestId;
 
     protected Ticket() {}
 
     public Ticket(long storeId, int ticketNumber, long requestedVariantId, String associateName, String zoneLabel,
-            Instant now) {
+            String clientRequestId, Instant now) {
         this.storeId = storeId;
         this.ticketNumber = ticketNumber;
         this.requestedVariantId = requestedVariantId;
         this.associateName = associateName;
         this.zoneLabel = zoneLabel;
+        this.clientRequestId = clientRequestId;
         this.status = TicketStatus.PENDING;
         this.createdAt = now;
         this.updatedAt = now;
+    }
+
+    /** Même demande : compare les valeurs stockées, donc après remplacement d'un {@code associateName} omis. */
+    public boolean hasSameRequest(long requestedVariantId, String associateName, String zoneLabel) {
+        return this.requestedVariantId == requestedVariantId
+                && this.associateName.equals(associateName)
+                && this.zoneLabel.equals(zoneLabel);
     }
 
     public Long getId() {
