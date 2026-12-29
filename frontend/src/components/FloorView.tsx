@@ -56,7 +56,7 @@ function FloorScreen() {
   const { profile, updateProfile, locale, t, toast, toastError } = useApp();
   const zoneSelectId = useId();
   const { tickets, products, loading, applyTicket, applyProduct, onTicketEvent } = useRealtime();
-  const { queued, failed, send, dismiss } = useOutbox();
+  const { queued, failed, send, cancel, resend, dismiss } = useOutbox();
   const responses = useAction();
   const cancellations = useAction();
   const catalog = useCatalogFilter(products);
@@ -122,7 +122,7 @@ function FloorScreen() {
         { storeId, requestedVariantId: variant.id, associateName: name, zoneLabel: zone },
         { productName: product.name, size: variant.size, color: variant.color },
       );
-      if (outcome === "failed") {
+      if (outcome === "failed" || outcome === "cancelled") {
         unlock();
         return;
       }
@@ -154,6 +154,12 @@ function FloorScreen() {
       },
       (error) => (isCancelConflict(error) ? t("cancelConflict") : null),
     );
+
+  const handleCancelQueued = async (id: string) => {
+    const ticket = await cancel(id);
+    // Livrée entre l'affichage et le tap : l'annulation vise le ticket.
+    if (ticket) handleCancel(ticket);
+  };
 
   const closeScanner = useCallback(() => {
     scanSession.current += 1;
@@ -242,6 +248,8 @@ function FloorScreen() {
         queued={queued}
         failed={failed}
         onDismissFailure={dismiss}
+        onCancelQueued={(id) => void handleCancelQueued(id)}
+        onResend={(id) => void resend(id)}
         associateName={name}
         isCancelling={cancellations.isBusy}
         onCancel={handleCancel}

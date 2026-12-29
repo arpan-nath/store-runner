@@ -2,15 +2,24 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { StoreRealtime } from "@/hooks/useStoreRealtime";
-import type { ApiClientError } from "@/lib/api";
 import { outboxOwner, startOutbox, type Outbox, type OutboxView } from "@/lib/outbox";
+import type { OutboxFailure, OutboxItem } from "@/lib/outboxStore";
 import type { StaffProfile, Ticket } from "@/types/api";
 
 export interface TicketOutbox extends OutboxView {
   /** Enregistre la demande sur l'appareil, puis l'envoie. N'échoue pas. */
   send: Outbox["send"];
+  cancel: Outbox["cancel"];
+  resend: Outbox["resend"];
   /** Masque un échec lu par l'associé. */
   dismiss: Outbox["dismiss"];
+}
+
+export interface OutboxNotices {
+  sent: (ticket: Ticket) => void;
+  failed: (failure: OutboxFailure) => void;
+  cancelled: (item: OutboxItem, ticket: Ticket | null) => void;
+  taken: (item: OutboxItem) => void;
 }
 
 const EMPTY: OutboxView = { queued: [], failed: [] };
@@ -20,10 +29,10 @@ export function useTicketOutbox(
   staff: StaffProfile | null,
   token: string | null,
   realtime: StoreRealtime,
-  notify: { sent: (ticket: Ticket) => void; failed: (error: ApiClientError) => void },
+  notify: OutboxNotices,
 ): TicketOutbox {
   const owner = staff && token ? outboxOwner(staff) : null;
-  const { connection } = realtime;
+  const { connection, syncCount } = realtime;
   const [view, setView] = useState<OutboxView>(EMPTY);
   const outbox = useRef<Outbox | null>(null);
   const latest = useRef({ realtime, notify });
@@ -42,7 +51,15 @@ export function useTicketOutbox(
         latest.current.realtime.applyTicket(ticket);
         latest.current.notify.sent(ticket);
       },
-      onFailed: (error) => latest.current.notify.failed(error),
+      onFailed: (failure) => latest.current.notify.failed(failure),
+      onCancelled: (item, ticket) => {
+        if (ticket) latest.current.realtime.applyTicket(ticket);
+        latest.current.notify.cancelled(item, ticket);
+      },
+      onTaken: (item, ticket) => {
+        latest.current.realtime.applyTicket(ticket);
+        latest.current.notify.taken(item);
+      },
       // Un refus rend le stock affiché douteux ; une livraison prouve que le réseau est revenu.
       onSettled: ({ failed }) => {
         const { syncFailed, resync } = latest.current.realtime;
@@ -58,8 +75,14 @@ export function useTicketOutbox(
   }, [owner, token]);
 
   useEffect(() => {
-    if (connection === "connected") outbox.current?.flush();
+    if (connection !== "connected") return;
+    outbox.current?.trustNetwork();
+    outbox.current?.flush();
   }, [connection]);
+
+  useEffect(() => {
+    if (syncCount > 0 && outbox.current?.trustNetwork()) outbox.current.flush();
+  }, [syncCount]);
 
   const send = useCallback<Outbox["send"]>(async (request, item) => {
     if (!outbox.current) throw new Error("send requires an authenticated session");
@@ -68,7 +91,15 @@ export function useTicketOutbox(
     if (outcome === "stopped") outbox.current?.flush();
     return outcome;
   }, []);
+  const cancel = useCallback<Outbox["cancel"]>(
+    async (id) => (await outbox.current?.cancel(id)) ?? null,
+    [],
+  );
+  const resend = useCallback<Outbox["resend"]>(async (id) => outbox.current?.resend(id), []);
   const dismiss = useCallback<Outbox["dismiss"]>((id) => outbox.current?.dismiss(id), []);
 
-  return useMemo(() => ({ ...view, send, dismiss }), [dismiss, send, view]);
+  return useMemo(
+    () => ({ ...view, send, cancel, resend, dismiss }),
+    [cancel, dismiss, resend, send, view],
+  );
 }

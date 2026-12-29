@@ -1,32 +1,52 @@
-import { ApiClientError, createTicket } from "@/lib/api";
+import {
+  ApiClientError,
+  cancelTicket,
+  createTicket,
+  getHealth,
+  type ClientErrorCode,
+} from "@/lib/api";
 import {
   isMemoryOnly,
   moveToFailed,
   putQueued,
   readOutbox,
   removeFromOutbox,
+  updateQueued,
   type OutboxContent,
   type OutboxFailure,
   type OutboxItem,
+  type WaitReason,
 } from "@/lib/outboxStore";
 import { loadSession } from "@/lib/session";
 import { randomUuid } from "@/lib/uuid";
 import type { CreateTicketRequest, StaffProfile, Ticket } from "@/types/api";
 
 export const RETRY_BASE_MS = 1_000;
-export const RETRY_CAP_MS = 30_000;
+export const RETRY_CAP_MS = 10_000;
+/** Onglet masqué : le retour à l'écran relance l'envoi de toute façon. */
+export const RETRY_CAP_HIDDEN_MS = 30_000;
+/** Échecs serveur au-delà desquels une demande laisse passer les suivantes. */
+export const MAX_BLOCKING_FAILURES = 3;
+/** Au-delà, l'associé décide : le client est peut-être parti. */
+export const EXPIRY_MS = 30 * 60_000;
 const LOCK_WAIT_MS = 15_000;
 const CHANNEL = "store-runner:outbox";
 
 /**
  * `queued` : gardée, renvoi automatique. `memory` : idem, mais perdue si l'app est fermée.
+ * `cancelled` : l'associé l'a annulée avant la réponse.
  * `stopped` : gardée, la session s'est fermée ou a changé entre-temps.
  */
-export type SendOutcome = "sent" | "queued" | "memory" | "failed" | "stopped";
+export type SendOutcome = "sent" | "queued" | "memory" | "failed" | "cancelled" | "stopped";
 
 export interface QueuedRequest extends OutboxItem {
-  /** `sending` tant que le premier essai n'a pas échoué. */
-  phase: "sending" | "waiting";
+  /**
+   * `sending` tant que le premier essai n'a pas échoué. `expired` : ne part plus sans
+   * « Renvoyer ». `cancelling` : annulation à confirmer par le serveur.
+   */
+  phase: "sending" | "waiting" | "expired" | "cancelling";
+  /** Cause affichée ; derrière une demande bloquée, celle de cette demande. */
+  reason: WaitReason;
   memoryOnly: boolean;
 }
 
@@ -39,7 +59,11 @@ export interface OutboxOptions {
   owner: string;
   onChange: (view: OutboxView) => void;
   onDelivered: (ticket: Ticket) => void;
-  onFailed: (error: ApiClientError) => void;
+  onFailed: (failure: OutboxFailure) => void;
+  /** Demande annulée ; `ticket` si le serveur en avait créé un. */
+  onCancelled: (item: OutboxItem, ticket: Ticket | null) => void;
+  /** Annulation refusée : un runner a déjà pris le ticket. */
+  onTaken: (item: OutboxItem, ticket: Ticket) => void;
   /** Fin d'une passe où au moins une demande a été livrée ou refusée. */
   onSettled: (result: { failed: boolean }) => void;
 }
@@ -49,7 +73,17 @@ export interface Outbox {
     request: Omit<CreateTicketRequest, "clientRequestId">,
     item: OutboxItem["item"],
   ) => Promise<SendOutcome>;
+  /** Déclencheur explicite : retente aussi les demandes en pause après des échecs serveur. */
   flush: () => void;
+  /**
+   * Le serveur vient de répondre : `navigator.onLine === false` est faux, on l'ignore.
+   * Vrai si l'envoi était retenu.
+   */
+  trustNetwork: () => boolean;
+  /** Annule une demande en file. Rend le ticket si elle vient d'être livrée : à annuler. */
+  cancel: (id: string) => Promise<Ticket | null>;
+  /** Renvoie une demande expirée, à l'identique. */
+  resend: (id: string) => Promise<void>;
   dismiss: (id: string) => void;
   stop: () => void;
 }
@@ -69,9 +103,35 @@ function isDefinitive(error: unknown): error is ApiClientError {
     error instanceof ApiClientError &&
     error.status >= 400 &&
     error.status < 500 &&
-    ![401, 408, 429].includes(error.status)
+    ![401, 408, 429].includes(error.status) &&
+    // 403 d'un proxy : l'API n'a pas vu la demande.
+    !(error.status === 403 && error.foreign)
   );
 }
+
+function isNetworkError(error: unknown): boolean {
+  return error instanceof ApiClientError && error.status === 0 && !error.foreign;
+}
+
+/** Lecture sans effet. Une page de proxy ou de portail captif ne compte pas comme réponse. */
+async function serverAnswers(): Promise<boolean> {
+  try {
+    return typeof (await getHealth()).status === "string";
+  } catch (error) {
+    return error instanceof ApiClientError && error.status > 0 && !error.foreign;
+  }
+}
+
+/**
+ * Le serveur cherche la clé avant ces contrôles, ou refuse ce corps à chaque fois : aucun
+ * ticket n'existe. Un 403 ne prouve rien, le rôle a pu changer depuis le premier essai.
+ */
+const NO_TICKET_CODES: ClientErrorCode[] = [
+  "VARIANT_OUT_OF_STOCK",
+  "VARIANT_NOT_FOUND",
+  "STORE_NOT_FOUND",
+  "VALIDATION_ERROR",
+];
 
 function isTicket(value: unknown): value is Ticket {
   if (typeof value !== "object" || value === null) return false;
@@ -82,6 +142,32 @@ function isTicket(value: unknown): value is Ticket {
   );
 }
 
+function ensureTicket(value: unknown): Ticket {
+  if (!isTicket(value)) throw new Error("Malformed ticket");
+  return value;
+}
+
+const failuresOf = (x: OutboxItem) => x.serverFailures ?? 0;
+/** Sortie de l'ordre d'envoi : retentée à son rythme, sans retenir les suivantes. */
+const isPaused = (x: OutboxItem) => failuresOf(x) >= MAX_BLOCKING_FAILURES;
+/** Une horloge reculée ne doit pas repousser l'essai indéfiniment. */
+const isDue = ({ retryAt = 0 }: OutboxItem, now: number) =>
+  retryAt <= now || retryAt > now + RETRY_CAP_HIDDEN_MS;
+const expiresAt = (x: OutboxItem) => Date.parse(x.resentAt ?? x.createdAt) + EXPIRY_MS;
+const isCancelling = (x: OutboxItem) => x.cancelling === true || cancelRequested.has(x.id);
+/** Une annulation n'expire jamais. */
+const isExpired = (x: OutboxItem) => !isCancelling(x) && Date.now() >= expiresAt(x);
+
+function backoff(failures: number): number {
+  const cap = document.visibilityState === "hidden" ? RETRY_CAP_HIDDEN_MS : RETRY_CAP_MS;
+  const delay = Math.min(cap, RETRY_BASE_MS * 2 ** Math.min(failures, 10));
+  return delay * (0.5 + Math.random() / 2);
+}
+
+/** « Annuler » touché : visible tout de suite, avant l'écriture sur l'appareil. */
+const cancelRequested = new Set<string>();
+/** Tickets reçus : un « Annuler » touché au même instant vise alors le ticket. */
+const delivered = new Map<string, Ticket>();
 /** Demandes livrées ou masquées : ignorées même si leur suppression a échoué. */
 const closedIds = new Set<string>();
 let lastOrder = 0;
@@ -122,20 +208,27 @@ function exclusive<T>(owner: string, task: () => Promise<T>): Promise<T> {
 
 /* ---------- File d'un employé ---------- */
 
-type PassResult = "done" | "retry" | "halted";
+/** `held` : l'appareil se dit hors ligne, aucun essai avant une preuve que le réseau marche. */
+type PassResult = "done" | "retry" | "held" | "halted";
 
 export function startOutbox({
   owner,
   onChange,
   onDelivered,
   onFailed,
+  onCancelled,
+  onTaken,
   onSettled,
 }: OutboxOptions): Outbox {
   let stopped = false;
   let running = false;
   let again = false;
+  let forced = false;
   let attempts = 0;
+  let ignoreOffline = false;
+  let probing = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   let reads = 0;
   let content: OutboxContent = { queued: [], failed: [], complete: true };
   let shown = 0;
@@ -147,6 +240,8 @@ export function startOutbox({
   const notifyTabs = () => {
     if (!stopped) channel?.postMessage(owner);
   };
+
+  const isHeld = () => navigator.onLine === false && !ignoreOffline;
 
   const release = (id: string, outcome: SendOutcome) => {
     waiters.get(id)?.resolve(outcome);
@@ -161,10 +256,21 @@ export function startOutbox({
   const emit = () => {
     if (stopped) return;
     const isOpen = (x: OutboxItem) => !closedIds.has(x.id);
+    const queued = content.queued.filter(isOpen);
+    const active = queued.filter((x) => !isExpired(x));
+    const held = isHeld();
+    const headReason =
+      active.find((x) => !isPaused(x))?.reason ?? active.find((x) => x.reason)?.reason ?? "network";
+    const phaseOf = (x: OutboxItem): QueuedRequest["phase"] => {
+      if (isCancelling(x)) return "cancelling";
+      if (isExpired(x)) return "expired";
+      return fresh.has(x.id) ? "sending" : "waiting";
+    };
     const view: OutboxView = {
-      queued: content.queued.filter(isOpen).map((x) => ({
+      queued: queued.map((x) => ({
         ...x,
-        phase: fresh.has(x.id) ? "sending" : "waiting",
+        phase: phaseOf(x),
+        reason: held ? "network" : ((isPaused(x) && x.reason) || headReason),
         memoryOnly: isMemoryOnly(x.id),
       })),
       failed: content.failed.filter(isOpen),
@@ -172,6 +278,16 @@ export function startOutbox({
     const size = view.queued.length + view.failed.length;
     if (size > 0 || shown > 0) onChange(view);
     shown = size;
+
+    clearTimeout(expiryTimer);
+    const deadlines = active
+      .filter((x) => !isCancelling(x))
+      .map(expiresAt)
+      .filter(Number.isFinite);
+    if (deadlines.length > 0) {
+      const delay = Math.min(...deadlines) - Date.now();
+      expiryTimer = setTimeout(emit, Math.min(EXPIRY_MS, Math.max(0, delay)));
+    }
   };
 
   const read = async (): Promise<OutboxContent> => {
@@ -200,64 +316,137 @@ export function startOutbox({
     return next;
   };
 
-  /** Vide la file dans l'ordre, jusqu'au premier échec passager. */
+  /** Retire une demande close ; `closedIds` la masque même si l'écriture échoue. */
+  const close = async (id: string) => {
+    closedIds.add(id);
+    emit();
+    await removeFromOutbox(id);
+    notifyTabs();
+  };
+
+  /**
+   * Vide la file dans l'ordre, jusqu'au premier échec passager. Une demande en pause passe
+   * après les autres et n'arrête pas la passe ; chacune est essayée une fois au plus.
+   */
   const pass = async (): Promise<PassResult> => {
+    const retryPaused = forced;
+    forced = false;
+    const tried = new Set<string>();
     let settled = false;
     let refused = false;
+    const halt = (): PassResult => {
+      releaseAll("stopped");
+      emit();
+      return "halted";
+    };
     try {
       while (!stopped) {
         const tracked = [...waiters].filter(([, w]) => w.stored).map(([id]) => id);
         const { queued, failed, complete } = await read();
         if (stopped) break;
-        const next = queued[0];
+        for (const id of complete ? tracked : []) {
+          // Déjà traitées par un autre onglet.
+          if (queued.some((x) => x.id === id)) continue;
+          release(id, failed.some((x) => x.id === id) ? "failed" : "sent");
+        }
+        const now = Date.now();
+        const sendable = queued.filter((x) => !tried.has(x.id) && !isExpired(x));
+        const next =
+          sendable.find((x) => !isPaused(x)) ?? sendable.find((x) => retryPaused || isDue(x, now));
         if (!next) {
           if (!complete) return "retry";
-          // Déjà traitées par un autre onglet.
-          for (const id of tracked) {
-            release(id, failed.some((x) => x.id === id) ? "failed" : "sent");
-          }
           attempts = 0;
           return "done";
         }
-
-        // Synchrone avec la lecture du jeton dans `api.ts` : rien ne s'intercale.
-        if (!ownsSession(owner)) {
-          releaseAll("stopped");
+        if (isHeld()) {
+          releaseAll("queued");
           emit();
-          return "halted";
+          return "held";
         }
-        let ticket: Ticket;
+        if (!ownsSession(owner)) return halt();
+
+        const { id } = next;
+        tried.add(id);
+        // Écrit avant que le POST parte : au-delà, un ticket existe peut-être.
+        const { after: item } = await updateQueued(next, (x) =>
+          x.attempted === false && cancelRequested.has(id) ? x : { ...x, attempted: true },
+        );
+        if (stopped) break;
+        // Retirée par un autre onglet, ou annulation locale en cours d'écriture.
+        if (!item || item.attempted === false) continue;
+        // Synchrone avec la lecture du jeton dans `api.ts` : rien ne s'intercale.
+        if (!ownsSession(owner)) return halt();
+
+        let ticket: Ticket | null = null;
         try {
-          ticket = await createTicket(next.body);
-          if (!isTicket(ticket)) throw new Error("Malformed ticket");
-        } catch (error) {
-          if (error instanceof ApiClientError && error.status === 401) {
-            releaseAll("stopped");
+          ticket = ensureTicket(await createTicket(item.body));
+          delivered.set(id, ticket);
+          // Une seule transaction : une annulation arrivée pendant l'envoi n'est pas perdue.
+          const { after: toCancel } = await updateQueued(item, (x) =>
+            isCancelling(x) ? { ...x, attempted: true, cancelling: true } : null,
+          );
+          if (!toCancel) {
+            closedIds.add(id);
+            settled = true;
+            attempts = 0;
             emit();
-            return "halted";
+            // Touchée juste après l'écriture : `cancel` rend le ticket à annuler.
+            if (!cancelRequested.has(id) && ownsSession(owner)) onDelivered(ticket);
+            release(id, "sent");
+            notifyTabs();
+            continue;
           }
+          if (!ownsSession(owner)) return halt();
+          const cancelled = ensureTicket(await cancelTicket(ticket.id, item.body.associateName));
+          settled = true;
+          attempts = 0;
+          if (ownsSession(owner)) onCancelled(item, cancelled);
+          await close(id);
+        } catch (error) {
+          if (error instanceof ApiClientError && error.status === 401) return halt();
           if (!isDefinitive(error)) {
+            const isNetwork = isNetworkError(error);
+            const { after } = await updateQueued(item, (x) => {
+              const serverFailures = failuresOf(x) + (isNetwork ? 0 : 1);
+              const failure: OutboxItem = {
+                ...x,
+                serverFailures,
+                reason: isNetwork ? "network" : "server",
+              };
+              return isPaused(failure)
+                ? { ...failure, retryAt: Date.now() + backoff(serverFailures - 1) }
+                : failure;
+            });
+            if (!isNetwork && (!after || isPaused(after))) {
+              release(id, "queued");
+              continue;
+            }
+            // La cause d'abord : la carte ne doit pas afficher la précédente.
+            await read();
             releaseAll("queued");
             emit();
             return "retry";
           }
-          await moveToFailed(next, error.code);
-          await read();
+
           settled = refused = true;
           attempts = 0;
-          release(next.id, "failed");
-          if (ownsSession(owner)) onFailed(error);
-          notifyTabs();
-          continue;
+          const { after } = await updateQueued(item, (x) => x);
+          const cancelling = isCancelling(after ?? item);
+          if (cancelling && ticket && error.status === 409) {
+            if (ownsSession(owner)) onTaken(item, ticket);
+            await close(id);
+          } else if (cancelling && !ticket && NO_TICKET_CODES.includes(error.code)) {
+            if (ownsSession(owner)) onCancelled(item, null);
+            await close(id);
+          } else {
+            const failure: OutboxFailure = { ...item, cancelling, code: error.code };
+            await moveToFailed(failure, error.code);
+            await read();
+            release(id, "failed");
+            if (ownsSession(owner)) onFailed(failure);
+            notifyTabs();
+          }
         }
-        closedIds.add(next.id);
-        settled = true;
-        attempts = 0;
-        emit();
-        if (ownsSession(owner)) onDelivered(ticket);
-        release(next.id, "sent");
-        await removeFromOutbox(next.id);
-        notifyTabs();
       }
       return "halted";
     } finally {
@@ -267,9 +456,46 @@ export function startOutbox({
 
   const retryLater = () => {
     if (stopped || running || timer !== undefined) return;
-    const delay = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(attempts, 10));
+    timer = setTimeout(flush, backoff(attempts));
     attempts += 1;
-    timer = setTimeout(flush, delay * (0.5 + Math.random() / 2));
+  };
+
+  /** Les demandes en pause gardent leur propre rythme quand le reste de la file est vide. */
+  const retryPausedLater = () => {
+    if (stopped || running || timer !== undefined) return;
+    const dates = content.queued
+      .filter((x) => isPaused(x) && !isExpired(x))
+      .map((x) => x.retryAt ?? 0);
+    if (dates.length === 0) return;
+    const delay = Math.min(...dates) - Date.now();
+    timer = setTimeout(
+      flush,
+      Math.min(RETRY_CAP_HIDDEN_MS, Math.max(RETRY_BASE_MS / 2, delay)),
+    );
+  };
+
+  /** Envoi retenu : `navigator.onLine` peut se tromper, on interroge le serveur de temps en temps. */
+  const probeLater = () => {
+    if (stopped || running || probing || timer !== undefined) return;
+    timer = setTimeout(() => void probe(), backoff(attempts));
+    attempts += 1;
+  };
+
+  /** Ne touche à aucune demande, et ne change rien à l'écran tant que le serveur se tait. */
+  const probe = async () => {
+    timer = undefined;
+    if (!isHeld()) return flush();
+    // File vidée ou expirée entre-temps : le prochain envoi relancera la sonde.
+    if (!content.queued.some((x) => !closedIds.has(x.id) && !isExpired(x))) return;
+    probing = true;
+    const answered = await serverAnswers();
+    probing = false;
+    // Plus retenu : le déclencheur qui a levé l'attente a déjà relancé l'envoi.
+    if (stopped || !isHeld()) return;
+    if (!answered) return probeLater();
+    attempts = 0;
+    trustNetwork();
+    flushAll();
   };
 
   const run = async () => {
@@ -280,6 +506,8 @@ export function startOutbox({
     } while (again && !stopped && result !== "halted");
     running = false;
     if (result === "retry") retryLater();
+    if (result === "done") retryPausedLater();
+    if (result === "held") probeLater();
   };
 
   function flush(): void {
@@ -293,14 +521,30 @@ export function startOutbox({
     void run();
   }
 
-  const onOnline = () => {
-    attempts = 0;
+  const flushAll = () => {
+    forced = true;
     flush();
   };
+  const trustNetwork = () => {
+    if (!isHeld()) return false;
+    ignoreOffline = true;
+    emit();
+    return true;
+  };
+  const onOnline = () => {
+    ignoreOffline = false;
+    attempts = 0;
+    flushAll();
+  };
+  const onOffline = () => {
+    ignoreOffline = false;
+    emit();
+  };
   const onVisible = () => {
-    if (document.visibilityState === "visible") flush();
+    if (document.visibilityState === "visible") flushAll();
   };
   window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOffline);
   document.addEventListener("visibilitychange", onVisible);
   if (channel) {
     channel.onmessage = (event: MessageEvent<unknown>) => {
@@ -313,7 +557,7 @@ export function startOutbox({
   }
 
   void read();
-  flush();
+  flushAll();
 
   return {
     send: async (request, item) => {
@@ -326,6 +570,7 @@ export function startOutbox({
         createdAt: new Date().toISOString(),
         body: { ...request, clientRequestId: id },
         item,
+        attempted: false,
       };
       fresh.add(id);
       const outcome = new Promise<SendOutcome>((resolve) => {
@@ -340,7 +585,53 @@ export function startOutbox({
       const result = await outcome;
       return result === "queued" && !durable ? "memory" : result;
     },
-    flush,
+    flush: flushAll,
+    trustNetwork,
+    cancel: async (id) => {
+      const known = content.queued.find((x) => x.id === id);
+      if (!known) return delivered.get(id) ?? null;
+      cancelRequested.add(id);
+      release(id, "cancelled");
+      emit();
+      const { before, after } = await updateQueued(known, (x) =>
+        x.attempted === false ? null : { ...x, cancelling: true, retryAt: undefined },
+      );
+      if (after) {
+        notifyTabs();
+        await read();
+        flush();
+        return null;
+      }
+      if (!before) {
+        // Livrée, refusée ou retirée entre-temps : la lecture montre ce qu'il en reste.
+        await read();
+        return delivered.get(id) ?? null;
+      }
+      closedIds.add(id);
+      emit();
+      notifyTabs();
+      if (ownsSession(owner)) onCancelled(before, null);
+      return null;
+    },
+    resend: async (id) => {
+      const known = content.queued.find((x) => x.id === id);
+      if (!known) return;
+      await updateQueued(known, (x) =>
+        isCancelling(x)
+          ? x
+          : {
+              ...x,
+              resentAt: new Date().toISOString(),
+              serverFailures: 0,
+              retryAt: undefined,
+              reason: undefined,
+            },
+      );
+      fresh.add(id);
+      notifyTabs();
+      await read();
+      flush();
+    },
     dismiss: (id) => {
       closedIds.add(id);
       emit();
@@ -349,7 +640,9 @@ export function startOutbox({
     stop: () => {
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(expiryTimer);
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
       document.removeEventListener("visibilitychange", onVisible);
       channel?.close();
       releaseAll("stopped");

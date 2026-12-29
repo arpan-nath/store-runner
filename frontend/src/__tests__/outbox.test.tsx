@@ -11,14 +11,18 @@ vi.mock("@/lib/api", async (importOriginal) => {
     ApiClientError: actual.ApiClientError,
     isUnauthorized: actual.isUnauthorized,
     getMe: vi.fn(),
+    // Sonde hors ligne : sans réponse, pour ne pas lever l'attente à la place du test.
+    getHealth: () => Promise.reject(new TypeError("Failed to fetch")),
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     getStores: vi.fn(),
     createTicket: vi.fn(),
+    cancelTicket: vi.fn(),
   };
 });
 
 const WAITING = "En attente de réseau";
+const SERVER_DOWN = "Serveur indisponible, nouvel essai…";
 const SENT = /envoyée au runner/;
 const UNSENT_NOTICE = /demandes non envoyées sont conservées/;
 
@@ -38,13 +42,16 @@ async function loadApp() {
   ]);
   // `resetModules` garde les modules simulés, avec leurs appels passés.
   vi.mocked(api.createTicket).mockReset();
+  vi.mocked(api.cancelTicket).mockReset();
   vi.mocked(api.getStores).mockResolvedValue({ items: [] });
   return {
     ...fixtures,
     ...session,
     ...storage,
     createTicket: vi.mocked(api.createTicket),
+    cancelTicket: vi.mocked(api.cancelTicket),
     getProducts: vi.mocked(api.getProducts),
+    getTickets: vi.mocked(api.getTickets),
     offline: () => fixtures.apiError(0, "NETWORK_ERROR"),
     renderFloor: (options: { staff?: StaffProfile; empty?: boolean } = {}) =>
       harness.renderApp(<floor.FloorView />, {
@@ -144,7 +151,9 @@ describe("offline send", () => {
     expect(requests().getByText("Taille 8, Noir")).toBeInTheDocument();
     expect(requests().getByText("Femme")).toBeInTheDocument();
     expect(requests().queryByText("Aucune demande en cours.")).not.toBeInTheDocument();
-    expect(requests().queryByRole("button", { name: /Annuler/ })).not.toBeInTheDocument();
+    expect(
+      requests().getByRole("button", { name: "Annuler la demande : Air Max 90, taille 8, Noir" }),
+    ).toBeInTheDocument();
     expect(screen.queryByText(SENT)).not.toBeInTheDocument();
     expect(await rows("queue")).toHaveLength(1);
 
@@ -226,6 +235,25 @@ describe("offline send", () => {
     }
   });
 
+  it("scrolls the list back to the start only when a queued request appears", async () => {
+    holdBackoff();
+    app.createTicket.mockRejectedValue(app.offline());
+    await app.renderFloor();
+    await tap("8");
+    await screen.findByText(WAITING);
+    const list = requests().getByRole("list");
+
+    list.scrollLeft = 120;
+    await goOnline(); // Nouvel essai : la carte change d'état, sans nouvelle demande.
+    await waitFor(() => expect(app.createTicket).toHaveBeenCalledTimes(2));
+    await screen.findByText(WAITING);
+    expect(list.scrollLeft).toBe(120);
+
+    await tap("7.5");
+    await waitFor(() => expect(screen.getAllByText(WAITING)).toHaveLength(2));
+    expect(list.scrollLeft).toBe(0);
+  });
+
   it("labels a waiting request in English", async () => {
     holdBackoff();
     app.createTicket.mockRejectedValue(app.offline());
@@ -278,7 +306,7 @@ describe("retries", () => {
     app.createTicket.mockRejectedValueOnce(error()).mockResolvedValue(app.makeTicket());
     await app.renderFloor();
     await tap();
-    expect(await screen.findByText(WAITING)).toBeInTheDocument();
+    expect(await screen.findByText(SERVER_DOWN)).toBeInTheDocument();
     expect(await screen.findByText(SENT, {}, { timeout: 3000 })).toBeInTheDocument();
     expect(app.createTicket).toHaveBeenCalledTimes(2);
     await queueIsEmpty();
@@ -289,7 +317,7 @@ describe("retries", () => {
     app.createTicket.mockResolvedValueOnce({} as Ticket).mockResolvedValue(app.makeTicket());
     await app.renderFloor();
     await tap();
-    expect(await screen.findByText(WAITING)).toBeInTheDocument();
+    expect(await screen.findByText(SERVER_DOWN)).toBeInTheDocument();
     await goOnline();
     expect(await screen.findByText(SENT)).toBeInTheDocument();
   });
@@ -404,6 +432,138 @@ describe("definitive refusal", () => {
     expect(await screen.findByText(SENT)).toBeInTheDocument();
     expect(screen.getByText("Échec de l'envoi")).toBeInTheDocument();
     await queueIsEmpty();
+  });
+});
+
+describe("cancel and expiry on the floor", () => {
+  const CANCEL = { name: "Annuler la demande : Air Max 90, taille 8, Noir" };
+  const goOffline = () => vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+
+  it("cancels a request that never left the phone, in one tap and without network", async () => {
+    await app.renderFloor();
+    await settle(); // Le premier chargement prouverait que le réseau marche.
+    goOffline();
+    await tap();
+    expect(await screen.findByText(WAITING)).toBeInTheDocument();
+    await userEvent.click(requests().getByRole("button", CANCEL));
+    expect(
+      await screen.findByText("Demande annulée : Air Max 90, taille 8, Noir"),
+    ).toBeInTheDocument();
+    expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+    await queueIsEmpty();
+    expect(app.createTicket).not.toHaveBeenCalled();
+    expect(app.cancelTicket).not.toHaveBeenCalled();
+  });
+
+  it("sends although the browser says offline, once the socket connects", async () => {
+    app.createTicket.mockResolvedValue(app.makeTicket());
+    const { socket } = await app.renderFloor();
+    // Après le premier chargement : sa réussite prouverait déjà que le réseau marche.
+    await settle();
+    goOffline();
+    await tap();
+    await screen.findByText(WAITING);
+    expect(app.createTicket).not.toHaveBeenCalled();
+    await act(async () => socket.onStatus("connected"));
+    expect(await screen.findByText(SENT)).toBeInTheDocument();
+  });
+
+  it("sends although the browser says offline, once a REST resync succeeds", async () => {
+    app.createTicket.mockResolvedValue(app.makeTicket());
+    await app.renderFloor();
+    await settle();
+    goOffline();
+    await tap();
+    await screen.findByText(WAITING);
+    expect(app.createTicket).not.toHaveBeenCalled();
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(await screen.findByText(SENT)).toBeInTheDocument();
+  });
+
+  it("cancels on the server a request tapped while its send is in flight", async () => {
+    const ticket = app.makeTicket();
+    let answer: (ticket: Ticket) => void = () => undefined;
+    app.createTicket.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    app.cancelTicket.mockResolvedValue({ ...ticket, status: "CANCELLED" });
+    await app.renderFloor();
+    await tap();
+    await waitFor(() => expect(app.createTicket).toHaveBeenCalled());
+    await userEvent.click(await requests().findByRole("button", CANCEL));
+    expect(await requests().findByText("Annulation…")).toBeInTheDocument();
+    expect(requests().queryByRole("button", CANCEL)).not.toBeInTheDocument();
+
+    await act(async () => answer(ticket));
+    expect(await screen.findByText("Demande #017 annulée")).toBeInTheDocument();
+    expect(app.cancelTicket).toHaveBeenCalledExactlyOnceWith(ticket.id, "Camille");
+    expect(app.createTicket).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(SENT)).not.toBeInTheDocument();
+    await queueIsEmpty();
+  });
+
+  it("says that the runner was faster, naming the item, and resyncs", async () => {
+    holdBackoff();
+    app.createTicket.mockRejectedValueOnce(app.offline());
+    await app.renderFloor();
+    await tap();
+    await screen.findByText(WAITING);
+    const taken = app.makeTicket({ status: "FOUND" });
+    app.createTicket.mockResolvedValue(taken);
+    app.getTickets.mockResolvedValue({ storeId: 1, status: "ACTIVE", items: [taken] });
+    app.cancelTicket.mockRejectedValue(app.apiError(409, "TICKET_CONFLICT"));
+    app.getProducts.mockClear();
+    await userEvent.click(requests().getByRole("button", CANCEL));
+    expect(
+      await screen.findByText("Air Max 90, taille 8, Noir : Le runner a déjà pris ce ticket."),
+    ).toBeInTheDocument();
+    await queueIsEmpty();
+    expect(await screen.findByText("#017")).toBeInTheDocument();
+    expect(screen.queryByText("Annulation…")).not.toBeInTheDocument();
+    await waitFor(() => expect(app.getProducts).toHaveBeenCalled());
+  });
+
+  it("offers exactly Resend and Remove once expired", async () => {
+    holdBackoff();
+    app.createTicket.mockRejectedValue(app.offline());
+    await app.renderFloor();
+    await tap();
+    await screen.findByText(WAITING);
+    const body = app.createTicket.mock.calls[0]?.[0];
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 31 * 60_000);
+    app.createTicket.mockReset().mockResolvedValue(app.makeTicket());
+    await goOnline();
+    expect(await requests().findByText("Expirée")).toBeInTheDocument();
+    const card = requests().getByText("Expirée").closest("li") as HTMLElement;
+    expect(within(card).getAllByRole("button").map((x) => x.textContent)).toEqual([
+      "Renvoyer",
+      "Retirer",
+    ]);
+    expect(app.createTicket).not.toHaveBeenCalled();
+    vi.mocked(Date.now).mockRestore();
+    await userEvent.click(within(card).getByRole("button", { name: /^Renvoyer la demande/ }));
+    expect(await screen.findByText(SENT)).toBeInTheDocument();
+    expect(app.createTicket).toHaveBeenCalledExactlyOnceWith(body);
+  });
+
+  it("names the item in the failure toast", async () => {
+    app.createTicket.mockRejectedValue(app.apiError(409, "VARIANT_OUT_OF_STOCK"));
+    await app.renderFloor();
+    await tap();
+    expect(
+      await screen.findByText(/^Air Max 90, taille 8, Noir : .*vient de passer en rupture/),
+    ).toBeInTheDocument();
+  });
+
+  it("labels a server failure in English", async () => {
+    holdBackoff();
+    app.createTicket.mockRejectedValue(app.apiError(503, "INTERNAL_ERROR"));
+    await app.renderFloor();
+    act(() => app.saveProfile({ locale: "en" }));
+    await userEvent.click(await screen.findByRole("button", { name: /Request .* size 8,/ }));
+    expect(await screen.findByText("Server unavailable, retrying…")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Cancel request: Air Max 90, size 8, Noir" }),
+    ).toHaveTextContent("Cancel");
   });
 });
 

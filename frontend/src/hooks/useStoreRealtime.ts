@@ -26,6 +26,8 @@ export interface StoreRealtime {
   loading: boolean;
   syncing: boolean;
   syncFailed: boolean;
+  /** Nombre de relectures REST auxquelles le serveur a répondu : preuve que le réseau marche. */
+  syncCount: number;
   resync: () => Promise<void>;
   /** Applique une réponse REST sans attendre l'événement WebSocket. */
   applyTicket: (ticket: Ticket) => void;
@@ -51,6 +53,7 @@ export function useStoreRealtime(
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [syncFailed, setSyncFailed] = useState(false);
+  const [syncCount, setSyncCount] = useState(0);
 
   const listeners = useRef(new Set<TicketListener>());
   /** Un statut terminal est définitif : un message tardif ne doit pas rouvrir le ticket. */
@@ -172,6 +175,9 @@ export function useStoreRealtime(
     setSyncFailed(
       ticketsResult.status === "rejected" || productsResult.status === "rejected",
     );
+    if (ticketsResult.status === "fulfilled" || productsResult.status === "fulfilled") {
+      setSyncCount((count) => count + 1);
+    }
     setSyncing(false);
     setLoading(false);
   }, [emit, reportMissedOutOfStock, storeId]);
@@ -244,6 +250,7 @@ export function useStoreRealtime(
       loading,
       syncing,
       syncFailed,
+      syncCount,
       resync,
       applyTicket,
       applyVariant,
@@ -257,6 +264,7 @@ export function useStoreRealtime(
       loading,
       syncing,
       syncFailed,
+      syncCount,
       resync,
       applyTicket,
       applyVariant,

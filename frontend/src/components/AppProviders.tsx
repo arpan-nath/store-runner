@@ -133,9 +133,31 @@ function AppShell({ children }: { children: ReactNode }) {
       () => ({
         sent: ({ ticketNumber }) =>
           app.toast("success", app.t("ticketSent", { number: formatTicketNumber(ticketNumber) })),
-        failed: app.toastError,
+        failed: ({ item, code, cancelling }) =>
+          app.toast(
+            "error",
+            app.t("itemNotice", {
+              item: app.t("itemLabel", item),
+              reason: cancelling ? app.t("cancelUnconfirmed") : errorLabel(locale, code),
+            }),
+          ),
+        cancelled: ({ item }, ticket) =>
+          app.toast(
+            "info",
+            ticket
+              ? app.t("ticketCancelled", { number: formatTicketNumber(ticket.ticketNumber) })
+              : app.t("queuedCancelled", { item: app.t("itemLabel", item) }),
+          ),
+        taken: ({ item }) =>
+          app.toast(
+            "error",
+            app.t("itemNotice", {
+              item: app.t("itemLabel", item),
+              reason: app.t("cancelConflict"),
+            }),
+          ),
       }),
-      [app],
+      [app, locale],
     ),
   );
 
