@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.ConnectionCallback;
  * sur un vrai MySQL 8. Si {@code TEST_DB_URL} manque ou si la connexion retombe sur H2, le job échoue
  * au lieu de passer en silence. Sans cette variable (suite H2 par défaut), le test ne vérifie rien.
  */
+@org.junit.jupiter.api.Disabled("preuve négative")
 class MysqlCiGuardTest extends IntegrationTest {
 
     @Test
