@@ -22,6 +22,7 @@ Contrat partagé Backend / Frontend. Les noms de champs JSON sont en **camelCase
 | `product_id` | `productId` |
 | `subscriber_name` | `subscriberName` |
 | `is_active` | `isActive` |
+| `client_request_id` | `clientRequestId` (requête de §4.6 uniquement, jamais renvoyé) |
 
 `staff_members.pin_hash` n'est jamais exposé.
 
@@ -68,6 +69,7 @@ Toute erreur HTTP renvoie :
 | 409 | `ALTERNATIVE_INVALID` | Alternative hors produit, identique à la variante demandée, ou magasin différent |
 | 409 | `TICKET_ALREADY_RESOLVED` | Action sur un ticket terminal (`OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`) |
 | 409 | `TICKET_CONFLICT` | Annulation (`/cancel`) d'un ticket qui n'est plus `PENDING` |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | `clientRequestId` déjà utilisé dans ce magasin pour une demande au contenu différent (§4.6) |
 | 409 | `STAFF_NAME_EXISTS` | Nom déjà pris dans le magasin (sans tenir compte de la casse) |
 | 409 | `PIN_ALREADY_IN_USE` | PIN déjà utilisé par un membre actif du magasin |
 | 409 | `LAST_MANAGER_REQUIRED` | Désactivation ou rétrogradation du dernier `MANAGER` actif |
@@ -484,7 +486,8 @@ Création d'un ticket Associé (1 à 3 taps : produit → variante → envoi).
   "storeId": 1,
   "requestedVariantId": 42,
   "associateName": "Camille",
-  "zoneLabel": "Femme"
+  "zoneLabel": "Femme",
+  "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318"
 }
 ```
 
@@ -494,16 +497,34 @@ Création d'un ticket Associé (1 à 3 taps : produit → variante → envoi).
 | `requestedVariantId` | number | requis, variante du même magasin |
 | `associateName` | string | optionnel, max 80 ; omis, `null` ou vide → `name` du JWT |
 | `zoneLabel` | string | requis, non vide, max 80 |
+| `clientRequestId` | string | optionnel (omis ou `null` : pas d'idempotence) ; UUID au format 8-4-4-4-12, casse indifférente |
 
-**Réponse `201`** : objet ticket (même forme qu'un élément de §4.5), `status = PENDING`.
+**Réponse `201`** : ticket créé (même forme qu'un élément de §4.5), `status = PENDING`.
+
+**Réponse `200`** : rejeu d'une demande déjà acceptée ; ticket existant dans son **état actuel**.
 
 **Garde-fou** : si la variante a `stockQuantity <= 0` ou `isAvailable = false` → **`409 VARIANT_OUT_OF_STOCK`**. Aucun ticket n'est créé.
 
 Création transactionnelle : verrou `stores` (§2.4), `SELECT … FOR UPDATE` sur la variante (§2.1), contrôle d'appartenance au `storeId`, puis insert. La variante doit appartenir au magasin ; sinon `404 VARIANT_NOT_FOUND`.
 
-Après succès : événement WebSocket ticket `TICKET_CREATED`.
+Après une création (`201`) : événement WebSocket ticket `TICKET_CREATED` et notification push (§7).
 
-**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`.
+**Réessai sans doublon.** Le téléphone génère un `clientRequestId` par demande et le renvoie à l'identique, avec le même corps, tant qu'il n'a pas reçu de réponse. Sans `clientRequestId`, chaque envoi crée un ticket.
+
+| `clientRequestId` dans ce magasin | Contenu | Réponse |
+| --- | --- | --- |
+| jamais accepté | — | `201`, nouveau ticket |
+| déjà accepté | identique | `200`, même `id` et même `ticketNumber` ; ni événement, ni push, ni garde-fou stock |
+| déjà accepté | différent | `409 IDEMPOTENCY_KEY_REUSED`, ticket d'origine inchangé |
+
+- Contenu comparé : `requestedVariantId`, `associateName` et `zoneLabel`, au caractère près, sur les valeurs **effectives** (celles qui sont stockées). Un `associateName` omis équivaut donc au `name` du JWT envoyé explicitement. Si un autre membre se connecte entre les deux envois, un `associateName` omis change de valeur : `409`.
+- Le rejeu renvoie `200` même si la variante est devenue indisponible ou si le ticket a changé d'état (y compris terminal).
+- La clé est propre au magasin : la même clé dans un autre magasin désigne une autre demande.
+- Une demande refusée (`4xx`) ne consomme pas la clé.
+- Format : seule une chaîne JSON 8-4-4-4-12 est acceptée. Nombre, booléen, chaîne vide, accolades ou UUID sans tirets → `400 VALIDATION_ERROR`. La clé est stockée et comparée en minuscules.
+- Envois simultanés avec la même clé : un seul `201`, les autres reçoivent `200` ou `409` selon leur contenu. La clé est recherchée sous le verrou `stores`, avant le verrou de la variante ; `uk_tickets_store_client_request` tranche en dernier recours, puis le ticket du gagnant est relu dans une nouvelle transaction.
+
+**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 IDEMPOTENCY_KEY_REUSED`.
 
 ---
 

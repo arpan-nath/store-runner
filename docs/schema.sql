@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS product_variants (
 -- File KDS : INDEX (store_id, status, created_at)
 -- ticket_number : séquence monotone par magasin (affichage KDS),
 -- allouée dans la transaction de création sous SELECT ... FOR UPDATE sur stores.
+-- client_request_id : clé d'idempotence de la création (UUID du téléphone, en minuscules),
+-- NULL si la demande n'en portait pas.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS tickets (
   id                      BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -106,8 +108,10 @@ CREATE TABLE IF NOT EXISTS tickets (
   updated_at              DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
                                           ON UPDATE CURRENT_TIMESTAMP(3),
   resolved_at             DATETIME(3)     NULL,
+  client_request_id       VARCHAR(36)     NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_tickets_store_number (store_id, ticket_number),
+  UNIQUE KEY uk_tickets_store_client_request (store_id, client_request_id),
   KEY idx_tickets_kds_queue (store_id, status, created_at),
   KEY idx_tickets_requested_variant (requested_variant_id),
   KEY idx_tickets_alternative_variant (alternative_variant_id),

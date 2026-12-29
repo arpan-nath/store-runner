@@ -27,6 +27,7 @@ import com.storerunner.support.IntegrationTest;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -330,6 +331,19 @@ class WebPushTest extends IntegrationTest {
         expectSentTo("r1", "r2");
         assertThat(sent).extracting(Sent::payload).containsOnly(new PushNotificationPayload(
                 "Nouveau ticket #1", "Air Max 90 · 8 · Noir (A-12)", "/runner", ticket.get("id").asLong(), "ticket-1"));
+    }
+
+    @Test
+    void replayedCreationIsNotNotifiedAgain() throws Exception {
+        runnerDevice("r");
+        String json = """
+                {"storeId":%d,"requestedVariantId":%d,"zoneLabel":"Femme","clientRequestId":"%s"}"""
+                .formatted(storeId, requested, UUID.randomUUID());
+
+        assertThat(postJson("/tickets", json).status()).isEqualTo(201);
+        assertThat(postJson("/tickets", json).status()).isEqualTo(200);
+
+        expectSentTo("r");
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.storerunner;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.storerunner.support.IntegrationTest;
 import java.nio.charset.StandardCharsets;
@@ -9,15 +10,18 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.security.crypto.bcrypt.BCrypt;
 
-/** V4 : table staff_members, magasin LAV-01 et équipe de démonstration. */
+/** V4 : table staff_members, magasin LAV-01 et équipe de démonstration. V5 : tickets.client_request_id. */
 class Sprint3MigrationTest extends IntegrationTest {
 
     private static final List<String> DEMO_STAFF = List.of(
@@ -50,8 +54,60 @@ class Sprint3MigrationTest extends IntegrationTest {
     @Test
     void demoDataIsSeededByFlyway() {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM flyway_schema_history WHERE success = TRUE "
-                + "AND version IN ('1', '2', '3', '4')", Integer.class)).isEqualTo(4);
+                + "AND version IN ('1', '2', '3', '4', '5')", Integer.class)).isEqualTo(5);
         assertDemoData(jdbc);
+    }
+
+    /** Colonnes, dans l'ordre, de la contrainte unique d'idempotence. */
+    private static List<String> clientRequestKeyColumns(JdbcTemplate db) {
+        return db.queryForList("SELECT k.column_name FROM information_schema.table_constraints c "
+                + "JOIN information_schema.key_column_usage k ON k.constraint_schema = c.constraint_schema "
+                + "AND k.constraint_name = c.constraint_name AND k.table_name = c.table_name "
+                + "WHERE c.constraint_type = 'UNIQUE' AND LOWER(c.table_name) = 'tickets' "
+                + "AND LOWER(c.constraint_name) = 'uk_tickets_store_client_request' "
+                + (isMySql(db) ? "AND c.table_schema = DATABASE() " : "")
+                + "ORDER BY k.ordinal_position", String.class);
+    }
+
+    private static boolean isMySql(JdbcTemplate db) {
+        return "MySQL".equals(db.execute((ConnectionCallback<String>) c -> c.getMetaData().getDatabaseProductName()));
+    }
+
+    private static void assertClientRequestKey(JdbcTemplate db) {
+        assertThat(clientRequestKeyColumns(db)).containsExactly("store_id", "client_request_id");
+    }
+
+    @Test
+    void clientRequestIdIsUniquePerStore() {
+        assertClientRequestKey(jdbc);
+        String insert = "INSERT INTO tickets (store_id, ticket_number, requested_variant_id, associate_name, "
+                + "zone_label, client_request_id) VALUES (?, ?, ?, 'Camille', 'Femme', ?)";
+        jdbc.update(insert, storeId, 1, requested, null);
+        jdbc.update(insert, storeId, 2, requested, null);
+        jdbc.update(insert, storeId, 3, requested, "cle");
+        jdbc.update(insert, newStore(), 1, requested, "cle");
+
+        assertThatThrownBy(() -> jdbc.update(insert, storeId, 4, requested, "cle"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasMessageContaining("uk_tickets_store_client_request");
+    }
+
+    /** Mise à niveau d'une base en service : les tickets d'avant V5 sont conservés, sans clé. */
+    @Test
+    void v5KeepsExistingTickets() {
+        DriverManagerDataSource source = emptyDatabase("avant_v5");
+        flyway(source).target("4").load().migrate();
+        JdbcTemplate db = new JdbcTemplate(source);
+        assertThat(clientRequestKeyColumns(db)).isEmpty();
+        db.update("INSERT INTO tickets (store_id, ticket_number, requested_variant_id, associate_name, zone_label) "
+                + "SELECT p.store_id, 1, MIN(v.id), 'Camille', 'Femme' FROM product_variants v "
+                + "JOIN products p ON p.id = v.product_id JOIN stores s ON s.id = p.store_id "
+                + "WHERE s.code = 'MTL-01' GROUP BY p.store_id");
+
+        migrate(source);
+
+        assertClientRequestKey(db);
+        assertThat(db.queryForList("SELECT client_request_id FROM tickets", String.class)).containsOnlyNulls().hasSize(1);
     }
 
     private static DriverManagerDataSource emptyDatabase(String name) {
@@ -59,9 +115,13 @@ class Sprint3MigrationTest extends IntegrationTest {
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DEFAULT_NULL_ORDERING=HIGH", "sa", "");
     }
 
+    private static FluentConfiguration flyway(DriverManagerDataSource source) {
+        return Flyway.configure().dataSource(source).locations("classpath:db/migration")
+                .baselineOnMigrate(true).baselineVersion("0");
+    }
+
     private static void migrate(DriverManagerDataSource source) {
-        Flyway.configure().dataSource(source).locations("classpath:db/migration")
-                .baselineOnMigrate(true).baselineVersion("0").load().migrate();
+        flyway(source).load().migrate();
     }
 
     @Test
@@ -88,5 +148,6 @@ class Sprint3MigrationTest extends IntegrationTest {
         script.execute(source);
 
         assertDemoData(new JdbcTemplate(source));
+        assertClientRequestKey(new JdbcTemplate(source));
     }
 }

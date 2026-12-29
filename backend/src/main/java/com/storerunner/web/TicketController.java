@@ -14,13 +14,13 @@ import com.storerunner.web.dto.TicketListResponse;
 import com.storerunner.web.dto.TicketResponse;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -40,11 +40,13 @@ public class TicketController {
         return tickets.list(staff, storeId, status);
     }
 
+    /** 201 pour un nouveau ticket, 200 pour le rejeu d'une demande déjà acceptée (§4.6). */
     @PostMapping
     @AllowedRoles(StaffRole.ASSOCIATE)
-    @ResponseStatus(HttpStatus.CREATED)
-    TicketResponse create(AuthenticatedStaff staff, @Valid @RequestBody CreateTicketRequest request) {
-        return tickets.create(staff, request);
+    ResponseEntity<TicketResponse> create(
+            AuthenticatedStaff staff, @Valid @RequestBody CreateTicketRequest request) {
+        TicketService.Creation creation = tickets.create(staff, request);
+        return ResponseEntity.status(creation.replayed() ? HttpStatus.OK : HttpStatus.CREATED).body(creation.ticket());
     }
 
     @PostMapping("/{ticketId}/found")

@@ -20,6 +20,9 @@ public interface TicketRepository extends JpaRepository<Ticket, Long> {
 
     List<Ticket> findByStoreIdAndStatusInOrderByCreatedAtAscIdAsc(long storeId, Collection<TicketStatus> statuses);
 
+    /** Ticket déjà créé par cette demande (§4.6). À n'appeler que sous le verrou de la ligne {@code stores}. */
+    Optional<Ticket> findByStoreIdAndClientRequestId(long storeId, String clientRequestId);
+
     /** Tickets créés dans [{@code from}, {@code to}[. */
     @Query("select t from Ticket t where t.storeId = :storeId and t.createdAt >= :from and t.createdAt < :to")
     List<Ticket> findCreatedBetween(long storeId, Instant from, Instant to);
