@@ -62,6 +62,8 @@ const fr = {
   unsentRequests:
     "Des demandes non envoyées sont conservées sur cet appareil. La personne qui les a faites les retrouvera en se reconnectant.",
   ticketSent: "Demande {number} envoyée au runner",
+  ticketState: "Demande {number} ({item}) : {status}",
+  unknownStatus: "État inconnu",
   ticketFoundToast: "{number} : article trouvé, il arrive",
   ticketOutToast: "{number} : article introuvable en réserve ({item})",
 
@@ -357,6 +359,8 @@ const en: Dictionary = {
   unsentRequests:
     "Unsent requests are kept on this device. The person who made them will find them after signing in again.",
   ticketSent: "Request {number} sent to the runner",
+  ticketState: "Request {number} ({item}): {status}",
+  unknownStatus: "Unknown status",
   ticketFoundToast: "{number}: item found, on its way",
   ticketOutToast: "{number}: item not found in the backstore ({item})",
 
@@ -624,7 +628,8 @@ const statusLabels: Record<Locale, Record<TicketStatus, string>> = {
 };
 
 export function statusLabel(locale: Locale, status: TicketStatus): string {
-  return statusLabels[locale][status];
+  // Un serveur plus récent peut envoyer un statut que cette version ne connaît pas.
+  return statusLabels[locale][status] ?? translate(locale, "unknownStatus");
 }
 
 const roleLabels: Record<Locale, Record<StaffRole, string>> = {

@@ -118,6 +118,8 @@ function RunnerScreen() {
   const drawerTicket = tickets.find(
     (x) => x.id === drawerTicketId && canProposeAlternative(x.status),
   );
+  // Annulée, prise ou disparue après une resynchronisation : la demande n'est plus « nouvelle ».
+  const alertIsPending = tickets.some((x) => x.id === alert?.id && x.status === "PENDING");
   const alertItem = alert && resolveTicketVariant(alert, "requested", products);
 
   return (
@@ -149,7 +151,7 @@ function RunnerScreen() {
         </p>
       )}
 
-      {alert && (
+      {alert && alertIsPending && (
         <div
           key={`alert-${alert.id}`}
           role="alert"

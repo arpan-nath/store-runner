@@ -211,6 +211,94 @@ describe("server failures", () => {
     expect(app.card(2)?.reason).toBe("network");
   });
 
+  describe("a POST rejected by fetch while the browser is online", () => {
+    const healthy = () => json(200, { status: "UP", timestamp: "t" });
+    const rejectFirst = (body: CreateTicketRequest) =>
+      body.requestedVariantId === 1 ? offline() : accept(body);
+
+    it("counts as a server failure when /health answers", async () => {
+      onCreate = rejectFirst;
+      onHealth = healthy;
+      const timeouts = vi.spyOn(AbortSignal, "timeout");
+      const app = await open();
+      expect(await app.send(1)).toBe("queued");
+      expect(app.card(1)).toMatchObject({ reason: "server", serverFailures: 1 });
+      expect(probes()).toHaveLength(1);
+      expect(timeouts).toHaveBeenCalledWith(3_000);
+      void app.send(2);
+      await idle();
+      expect(variants()).toEqual([1, 1]);
+      expect(app.card(2)).toMatchObject({ phase: "waiting", reason: "server" });
+
+      await advance(2_000);
+      expect(variants()).toEqual([1, 1, 1, 2]);
+      expect(app.events).toEqual(["sent 2"]);
+      expect(app.card(1)).toMatchObject({ phase: "waiting", reason: "server" });
+      expect(probes()).toHaveLength(3); // Un contrôle neuf par échec.
+
+      onCreate = accept;
+      await advance(4_000);
+      expect(app.events).toEqual(["sent 2", "sent 1"]);
+    });
+
+    it.each([
+      ["fails too", offline],
+      ["is answered by a portal", () => new Response("<html>Portal</html>", { status: 200 })],
+    ])("stays a network failure when /health %s", async (_case, answer) => {
+      onCreate = rejectFirst;
+      onHealth = answer;
+      const app = await open();
+      await app.send(1);
+      void app.send(2);
+      await advance(30_000);
+      expect(posts().length).toBeGreaterThan(3);
+      expect(probes()).toHaveLength(posts().length);
+      expect(new Set(variants())).toEqual(new Set([1]));
+      expect(app.card(1)).toMatchObject({ reason: "network", serverFailures: 0 });
+      expect(app.events).toEqual([]);
+    });
+
+    it("is a network failure, without a check, if the device went offline meanwhile", async () => {
+      onCreate = () => {
+        setOnLine(false);
+        return offline();
+      };
+      onHealth = healthy;
+      const app = await open();
+      expect(await app.send(1)).toBe("queued");
+      expect(app.card(1)).toMatchObject({ reason: "network", serverFailures: 0 });
+      expect(probes()).toEqual([]);
+    });
+
+    it("still checks when the offline flag is known to be wrong", async () => {
+      setOnLine(false);
+      onCreate = offline;
+      onHealth = healthy;
+      const app = await open();
+      app.outbox.trustNetwork();
+      await app.send(1);
+      expect(app.card(1)).toMatchObject({ reason: "server", serverFailures: 1 });
+    });
+
+    it("applies to /cancel", async () => {
+      onCreate = offline;
+      const app = await open();
+      await app.send(1);
+      onCreate = accept;
+      onCancel = offline;
+      onHealth = healthy;
+      await app.outbox.cancel(app.card(1)?.id ?? "");
+      await until(() => app.card(1)?.serverFailures === 1);
+      expect(app.card(1)?.phase).toBe("cancelling");
+      await advance(7_000); // 2 + 4 s
+      expect(app.card(1)?.serverFailures).toBeGreaterThanOrEqual(3);
+      expect(await app.send(2)).toBe("sent");
+      onCancel = cancelled;
+      await advance(10_000);
+      expect(app.events).toEqual(["sent 2", "cancelled 1 101"]);
+    });
+  });
+
   it.each([
     ["an HTML 403", () => new Response("<html>Blocked</html>", { status: 403 })],
     ["an empty 403", () => new Response("", { status: 403 })],

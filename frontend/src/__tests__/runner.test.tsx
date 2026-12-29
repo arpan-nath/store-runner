@@ -5,11 +5,13 @@ import { RunnerView } from "@/components/RunnerView";
 import {
   completeTicket,
   getProductAlternatives,
+  getTickets,
   markTicketFound,
   markTicketOutOfStock,
   proposeTicketAlternative,
 } from "@/lib/api";
 import { playChime } from "@/lib/sound";
+import type { Ticket } from "@/types/api";
 import { ALTERNATIVE, makeProduct, makeProposal, makeTicket, makeVariant } from "./fixtures";
 import { renderApp } from "./harness";
 
@@ -182,5 +184,62 @@ describe("queue", () => {
     await userEvent.click(await button("Proposer une alternative"));
     await userEvent.click(await button("Fermer"));
     expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+});
+
+describe("new request banner", () => {
+  const banner = () => screen.queryByRole("alert");
+  const list = (tickets: Ticket[]) =>
+    vi.mocked(getTickets).mockResolvedValue({ storeId: 1, status: "ACTIVE", items: tickets });
+
+  it.each(["CANCELLED", "FOUND", "ALTERNATIVE_PROPOSED", "OUT_OF_STOCK"] as const)(
+    "disappears as soon as the ticket is %s",
+    async (status) => {
+      const { socket } = await renderApp(<RunnerView />, { products: [makeProduct()] });
+      act(() => socket.onTicket("TICKET_CREATED", makeTicket()));
+      expect(banner()).toHaveTextContent("Nouvelle demande #017");
+      act(() => socket.onTicket("TICKET_UPDATED", makeTicket({ status, updatedAt: LATER })));
+      expect(banner()).not.toBeInTheDocument();
+    },
+  );
+
+  it("disappears when this runner takes the ticket", async () => {
+    vi.mocked(markTicketFound).mockResolvedValue(
+      makeTicket({ status: "FOUND", updatedAt: LATER }),
+    );
+    const { socket } = await renderApp(<RunnerView />, { products: [makeProduct()] });
+    act(() => socket.onTicket("TICKET_CREATED", makeTicket()));
+    expect(banner()).toBeInTheDocument();
+    await userEvent.click(await button("J'ai l'item"));
+    expect(await button("Livré")).toBeInTheDocument();
+    expect(banner()).not.toBeInTheDocument();
+  });
+
+  it("shows a ticket found by a resync, then disappears when the next one no longer has it", async () => {
+    const { socket } = await renderApp(<RunnerView />, { products: [makeProduct()] });
+    expect(banner()).not.toBeInTheDocument();
+    list([makeTicket()]);
+    await act(async () => socket.onConnected());
+    expect(banner()).toHaveTextContent("Nouvelle demande #017");
+    expect(playChime).toHaveBeenCalledTimes(1);
+
+    list([]);
+    await act(async () => socket.onConnected());
+    expect(banner()).not.toBeInTheDocument();
+  });
+
+  it("stays for a ticket created while an older resync is in flight", async () => {
+    const { socket } = await renderApp(<RunnerView />, { products: [makeProduct()] });
+    let answer: () => void = () => undefined;
+    vi.mocked(getTickets).mockReturnValue(
+      new Promise((resolve) => {
+        answer = () => resolve({ storeId: 1, status: "ACTIVE", items: [] });
+      }),
+    );
+    act(() => socket.onConnected());
+    act(() => socket.onTicket("TICKET_CREATED", makeTicket()));
+    expect(banner()).toBeInTheDocument();
+    await act(async () => answer());
+    expect(banner()).toHaveTextContent("Nouvelle demande #017");
   });
 });

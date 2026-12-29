@@ -30,6 +30,8 @@ export const MAX_BLOCKING_FAILURES = 3;
 /** Au-delà, l'associé décide : le client est peut-être parti. */
 export const EXPIRY_MS = 30 * 60_000;
 const LOCK_WAIT_MS = 15_000;
+/** Contrôle après un échec sans réponse : court, la carte affiche encore « Envoi… ». */
+const CHECK_TIMEOUT_MS = 3_000;
 const CHANNEL = "store-runner:outbox";
 
 /**
@@ -58,7 +60,8 @@ export interface OutboxView {
 export interface OutboxOptions {
   owner: string;
   onChange: (view: OutboxView) => void;
-  onDelivered: (ticket: Ticket) => void;
+  /** `ticket` peut être déjà pris ou clos si un essai précédent l'avait créé. */
+  onDelivered: (ticket: Ticket, item: OutboxItem) => void;
   onFailed: (failure: OutboxFailure) => void;
   /** Demande annulée ; `ticket` si le serveur en avait créé un. */
   onCancelled: (item: OutboxItem, ticket: Ticket | null) => void;
@@ -114,9 +117,9 @@ function isNetworkError(error: unknown): boolean {
 }
 
 /** Lecture sans effet. Une page de proxy ou de portail captif ne compte pas comme réponse. */
-async function serverAnswers(): Promise<boolean> {
+async function serverAnswers(timeoutMs?: number): Promise<boolean> {
   try {
-    return typeof (await getHealth()).status === "string";
+    return typeof (await getHealth(timeoutMs)).status === "string";
   } catch (error) {
     return error instanceof ApiClientError && error.status > 0 && !error.foreign;
   }
@@ -391,7 +394,7 @@ export function startOutbox({
             attempts = 0;
             emit();
             // Touchée juste après l'écriture : `cancel` rend le ticket à annuler.
-            if (!cancelRequested.has(id) && ownsSession(owner)) onDelivered(ticket);
+            if (!cancelRequested.has(id) && ownsSession(owner)) onDelivered(ticket, item);
             release(id, "sent");
             notifyTabs();
             continue;
@@ -405,7 +408,10 @@ export function startOutbox({
         } catch (error) {
           if (error instanceof ApiClientError && error.status === 401) return halt();
           if (!isDefinitive(error)) {
-            const isNetwork = isNetworkError(error);
+            // Un 503 sans en-têtes CORS ou un délai dépassé ressemble à une coupure : seul un
+            // contrôle fait maintenant dit si l'API est joignable.
+            const isNetwork =
+              isNetworkError(error) && (isHeld() || !(await serverAnswers(CHECK_TIMEOUT_MS)));
             const { after } = await updateQueued(item, (x) => {
               const serverFailures = failuresOf(x) + (isNetwork ? 0 : 1);
               const failure: OutboxItem = {

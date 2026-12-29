@@ -326,10 +326,41 @@ describe("retries", () => {
     app.createTicket.mockResolvedValue(app.makeTicket({ status: "COMPLETED" }));
     await app.renderFloor();
     await tap();
-    expect(await screen.findByText(SENT)).toBeInTheDocument();
+    expect(
+      await screen.findByText("Demande #017 (Air Max 90, taille 8, Noir) : Livré"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(SENT)).not.toBeInTheDocument();
     await queueIsEmpty();
     expect(screen.queryByText("#017")).not.toBeInTheDocument();
     expect(screen.getByText("Aucune demande en cours.")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["CANCELLED", "Annulé", "Cancelled", "bg-blue-700"],
+    ["COMPLETED", "Livré", "Delivered", "bg-blue-700"],
+    ["OUT_OF_STOCK", "Rupture", "Out of stock", "bg-red-700"],
+    ["FOUND", "Trouvé", "Found", "bg-blue-700"],
+    ["ALTERNATIVE_PROPOSED", "Alternative proposée", "Alternative proposed", "bg-blue-700"],
+    ["ALTERNATIVE_ACCEPTED", "Alternative acceptée", "Alternative accepted", "bg-blue-700"],
+    ["ALTERNATIVE_DECLINED", "Alternative refusée", "Alternative declined", "bg-blue-700"],
+    ["ARCHIVED", "État inconnu", "Unknown status", "bg-blue-700"],
+  ])("shows the real state when the replay returns %s", async (status, fr, en, tone) => {
+    holdBackoff();
+    app.createTicket.mockRejectedValueOnce(app.offline());
+    app.createTicket.mockResolvedValue(app.makeTicket({ status: status as Ticket["status"] }));
+    await app.renderFloor();
+    await tap("8");
+    await screen.findByText(WAITING);
+    await goOnline();
+    const text = `Demande #017 (Air Max 90, taille 8, Noir) : ${fr}`;
+    expect(await screen.findByText(text)).toHaveClass(tone);
+
+    act(() => app.saveProfile({ locale: "en" }));
+    await userEvent.click(await screen.findByRole("button", { name: /Request .* size 7.5,/ }));
+    expect(
+      await screen.findByText(`Request #017 (Air Max 90, size 7.5, Noir): ${en}`),
+    ).toHaveClass(tone);
+    expect(screen.queryByText(/envoyée au runner|sent to the runner/)).not.toBeInTheDocument();
   });
 
   it("reloads the catalogue after delivery if the last resync had failed", async () => {

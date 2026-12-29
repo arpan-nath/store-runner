@@ -16,7 +16,7 @@ export interface TicketOutbox extends OutboxView {
 }
 
 export interface OutboxNotices {
-  sent: (ticket: Ticket) => void;
+  sent: (ticket: Ticket, item: OutboxItem) => void;
   failed: (failure: OutboxFailure) => void;
   cancelled: (item: OutboxItem, ticket: Ticket | null) => void;
   taken: (item: OutboxItem) => void;
@@ -47,9 +47,9 @@ export function useTicketOutbox(
     const current = startOutbox({
       owner,
       onChange: setView,
-      onDelivered: (ticket) => {
+      onDelivered: (ticket, item) => {
         latest.current.realtime.applyTicket(ticket);
-        latest.current.notify.sent(ticket);
+        latest.current.notify.sent(ticket, item);
       },
       onFailed: (failure) => latest.current.notify.failed(failure),
       onCancelled: (item, ticket) => {

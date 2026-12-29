@@ -16,7 +16,14 @@ import { useStoreRealtime, type StoreRealtime } from "@/hooks/useStoreRealtime";
 import { useTicketOutbox, type TicketOutbox } from "@/hooks/useTicketOutbox";
 import { ApiClientError, isUnauthorized } from "@/lib/api";
 import { formatTicketNumber } from "@/lib/domain";
-import { errorLabel, translate, type Locale, type MessageKey, type MessageVars } from "@/lib/i18n";
+import {
+  errorLabel,
+  statusLabel,
+  translate,
+  type Locale,
+  type MessageKey,
+  type MessageVars,
+} from "@/lib/i18n";
 import {
   DEFAULT_PROFILE,
   loadProfile,
@@ -131,8 +138,22 @@ function AppShell({ children }: { children: ReactNode }) {
     realtime,
     useMemo(
       () => ({
-        sent: ({ ticketNumber }) =>
-          app.toast("success", app.t("ticketSent", { number: formatTicketNumber(ticketNumber) })),
+        sent: ({ ticketNumber, status }, { item }) => {
+          const number = formatTicketNumber(ticketNumber);
+          if (status === "PENDING") {
+            app.toast("success", app.t("ticketSent", { number }));
+            return;
+          }
+          // Renvoi d'une demande déjà reçue : le runner l'a prise ou close entre-temps.
+          app.toast(
+            status === "OUT_OF_STOCK" ? "error" : "info",
+            app.t("ticketState", {
+              number,
+              item: app.t("itemLabel", item),
+              status: statusLabel(locale, status),
+            }),
+          );
+        },
         failed: ({ item, code, cancelling }) =>
           app.toast(
             "error",

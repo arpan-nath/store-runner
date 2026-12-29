@@ -201,8 +201,8 @@ async function request<T>(
   return payload as T;
 }
 
-export function getHealth(): Promise<HealthResponse> {
-  return request("GET", "/health", { isPublic: true });
+export function getHealth(timeoutMs?: number): Promise<HealthResponse> {
+  return request("GET", "/health", { isPublic: true, timeoutMs });
 }
 
 export function getStores(): Promise<StoresResponse> {
