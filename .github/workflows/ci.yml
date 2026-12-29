@@ -141,6 +141,7 @@ jobs:
         working-directory: backend
         run: |
           set -o pipefail
+          mkdir -p target
           mvn -B test | tee target/mysql-test.log
 
       - name: Check Flyway ran on MySQL 8
