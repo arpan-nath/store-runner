@@ -4,13 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.storerunner.support.IntegrationTest;
+import com.zaxxer.hikari.HikariDataSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
@@ -110,9 +114,39 @@ class Sprint3MigrationTest extends IntegrationTest {
         assertThat(db.queryForList("SELECT client_request_id FROM tickets", String.class)).containsOnlyNulls().hasSize(1);
     }
 
-    private static DriverManagerDataSource emptyDatabase(String name) {
-        return new DriverManagerDataSource("jdbc:h2:mem:" + name
-                + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DEFAULT_NULL_ORDERING=HIGH", "sa", "");
+    /**
+     * Base jetable vide, sur le même moteur que la suite : H2 en mémoire par défaut, ou une base neuve
+     * sur le serveur MySQL de {@code TEST_DB_URL} (job CI {@code backend-mysql}). Ainsi la branche MySQL
+     * de V5 (commentaires conditionnels MySQL) est aussi exécutée par la mise à niveau V4 → V5 et par docs/schema.sql.
+     */
+    private DriverManagerDataSource emptyDatabase(String name) {
+        if (!isMySql(jdbc)) {
+            return new DriverManagerDataSource("jdbc:h2:mem:" + name
+                    + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;DEFAULT_NULL_ORDERING=HIGH", "sa", "");
+        }
+        HikariDataSource suite = unwrapHikari();
+        String url = suite.getJdbcUrl();
+        String scratch = "sr_mig_" + name + "_" + UUID.randomUUID().toString().substring(0, 8);
+        jdbc.execute("CREATE DATABASE `" + scratch + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+        scratchDatabases.add(scratch);
+        return new DriverManagerDataSource(url.replaceFirst("^(jdbc:mysql://[^/]+/)[^?]*", "$1" + scratch),
+                suite.getUsername(), suite.getPassword());
+    }
+
+    private HikariDataSource unwrapHikari() {
+        try {
+            return jdbc.getDataSource().unwrap(HikariDataSource.class);
+        } catch (java.sql.SQLException e) {
+            throw new IllegalStateException("Source de données Hikari attendue", e);
+        }
+    }
+
+    private final List<String> scratchDatabases = new ArrayList<>();
+
+    @AfterEach
+    void dropScratchDatabases() {
+        scratchDatabases.forEach(db -> jdbc.execute("DROP DATABASE IF EXISTS `" + db + "`"));
+        scratchDatabases.clear();
     }
 
     private static FluentConfiguration flyway(DriverManagerDataSource source) {
