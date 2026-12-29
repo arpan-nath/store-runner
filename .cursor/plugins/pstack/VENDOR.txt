@@ -1,0 +1,4 @@
+source: https://github.com/cursor/plugins/tree/main/pstack
+commit: 572c11662fb2a377c3704d21a73bd0ab1034459f
+version: 0.15.51
+copied: 2026-12-29

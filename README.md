@@ -89,3 +89,15 @@ cd frontend && npm ci && npm run dev
 ```
 
 Le contrat à respecter pour développer Backend et Frontend en parallèle est [`docs/api-contract.md`](docs/api-contract.md).
+
+## Travail des agents
+
+Les règles partagées, pstack et la carte de vérification sont listées dans [`AGENTS.md`](AGENTS.md).
+
+- Principes : [`.cursor/skills/design-principles/SKILL.md`](.cursor/skills/design-principles/SKILL.md)
+- Objectifs : [`.cursor/skills/project-goals/SKILL.md`](.cursor/skills/project-goals/SKILL.md)
+- Recherche empirique : [`.cursor/skills/empirical-research/SKILL.md`](.cursor/skills/empirical-research/SKILL.md)
+- Décisions : [`docs/decisions.md`](docs/decisions.md)
+- Preuve QA : [`.cursor/skills/verify-store-runner/SKILL.md`](.cursor/skills/verify-store-runner/SKILL.md)
+
+pstack est activé dans [`.cursor/settings.json`](.cursor/settings.json). Arpan lance `/setup-pstack` pour choisir modèles et budget.
