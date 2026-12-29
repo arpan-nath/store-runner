@@ -133,6 +133,14 @@ jobs:
           cache: maven
           cache-dependency-path: backend/pom.xml
 
+      - name: Require CI_REQUIRE_MYSQL=true
+        run: |
+          echo "CI_REQUIRE_MYSQL=${CI_REQUIRE_MYSQL-<absente>}"
+          if [ "${CI_REQUIRE_MYSQL:-}" != "true" ]; then
+            echo "::error::CI_REQUIRE_MYSQL doit valoir exactement 'true' pour que MysqlCiGuardTest soit actif (valeur : '${CI_REQUIRE_MYSQL-<absente>}')."
+            exit 1
+          fi
+
       - name: Show MySQL server version
         run: |
           docker exec "${{ job.services.mysql.id }}" mysql -uroot -e "SELECT VERSION() AS mysql_version;"
@@ -156,9 +164,28 @@ jobs:
             echo "::error::Une migration Flyway a tourné sur H2 dans le job MySQL."
             exit 1
           fi
-          for cls in Sprint3MigrationTest IdempotentTicketCreateTest MysqlCiGuardTest; do
-            grep -E "Tests run:.*in com\.storerunner\.$cls$" target/surefire-reports/*.txt || {
-              echo "::error::$cls non exécuté."
-              exit 1
-            }
-          done
+          # Rapports XML surefire : un test ignoré (@Disabled) ne compte pas comme exécuté.
+          sed 's/^          //' <<'PY' | python3 -
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          failed = False
+          for cls in ("Sprint3MigrationTest", "IdempotentTicketCreateTest", "MysqlCiGuardTest"):
+              report = Path(f"target/surefire-reports/TEST-com.storerunner.{cls}.xml")
+              if not report.is_file():
+                  print(f"::error::{cls} : rapport surefire {report} absent (classe non exécutée).")
+                  failed = True
+                  continue
+              attrs = ET.parse(report).getroot().attrib
+              counts = {k: int(attrs.get(k, "0")) for k in ("tests", "skipped", "failures", "errors")}
+              print(f"{cls}: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+              if counts["tests"] <= 0 or counts["skipped"] != 0:
+                  print(f"::error::{cls} : attendu tests > 0 et skipped = 0 "
+                        f"(tests={counts['tests']}, skipped={counts['skipped']}).")
+                  failed = True
+              if counts["failures"] or counts["errors"]:
+                  print(f"::error::{cls} : failures={counts['failures']}, errors={counts['errors']}.")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
