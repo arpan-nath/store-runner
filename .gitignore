@@ -87,6 +87,8 @@ temp/
 *.bak
 
 # --- Test / tooling ---
+.verify-run/
+.verify-artifacts/
 .nyc_output/
 .eslintcache
 .stylelintcache

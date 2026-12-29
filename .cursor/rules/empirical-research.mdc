@@ -1,0 +1,10 @@
+---
+description: Comment trancher entre deux approches Store Runner par mesure, puis consigner la décision.
+alwaysApply: true
+---
+
+# Recherche empirique
+
+Quand on hésite entre deux approches, construire les deux en petit, les mesurer contre les objectifs du projet, garder la meilleure et écrire pourquoi dans `docs/decisions.md`.
+
+Exemple : scan du code-barres contre choix de l'article dans une liste.
