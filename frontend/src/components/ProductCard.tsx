@@ -6,7 +6,8 @@ import { ProductThumb } from "@/components/ui";
 import { isVariantRequestable, sortVariants } from "@/lib/domain";
 import type { Product, Variant } from "@/types/api";
 
-export type RequestState = "sending" | "sent";
+/** `queued` : gardée sur l'appareil, pas encore reçue par le serveur. */
+export type RequestState = "sending" | "sent" | "queued";
 
 interface ProductCardProps {
   product: Product;
@@ -93,9 +94,11 @@ function VariantButton({
           ? "cursor-not-allowed border-dashed border-neutral-300 bg-neutral-100 text-neutral-500"
           : state === "sent"
             ? "border-emerald-700 bg-emerald-700 text-white"
-            : state === "sending"
-              ? "border-blue-700 bg-blue-100 text-blue-900"
-              : "border-neutral-800 bg-white text-neutral-900 active:bg-blue-700 active:text-white"
+            : state === "queued"
+              ? "border-amber-500 bg-amber-100 text-amber-950"
+              : state === "sending"
+                ? "border-blue-700 bg-blue-100 text-blue-900"
+                : "border-neutral-800 bg-white text-neutral-900 active:bg-blue-700 active:text-white"
       }`}
     >
       <span className={`leading-tight ${requestable ? "" : "line-through"}`}>

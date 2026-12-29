@@ -71,12 +71,13 @@ describe("ticket creation", () => {
     await renderApp(<FloorView />, catalogue);
     await userEvent.dblClick(await screen.findByRole("button", { name: /Demander .* taille 8,/ }));
 
-    expect(createTicket).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(createTicket).toHaveBeenCalledTimes(1));
     expect(createTicket).toHaveBeenCalledWith({
       storeId: 1,
       requestedVariantId: 42,
       associateName: "Camille",
       zoneLabel: "Femme",
+      clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     expect(await screen.findByText("Demande #017 envoyée au runner")).toBeInTheDocument();
     expect(screen.getByText("En attente")).toBeInTheDocument();
@@ -104,7 +105,10 @@ describe("ticket creation", () => {
     });
     await userEvent.click(button);
 
-    expect(await screen.findByText(/vient de passer en rupture/)).toBeInTheDocument();
+    // Le toast et la demande en échec donnent la même raison.
+    await waitFor(() =>
+      expect(screen.getAllByText(/vient de passer en rupture/)).toHaveLength(2),
+    );
     expect(
       await screen.findByRole("button", { name: /taille 8, Noir : rupture/ }),
     ).toBeDisabled();

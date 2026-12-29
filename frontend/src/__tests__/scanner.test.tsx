@@ -72,8 +72,10 @@ describe("manual code entry", () => {
     expect(createTicket).not.toHaveBeenCalled();
 
     await userEvent.click(match);
-    expect(createTicket).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ requestedVariantId: 42 }),
+    await waitFor(() =>
+      expect(createTicket).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ requestedVariantId: 42 }),
+      ),
     );
   });
 

@@ -73,6 +73,7 @@ export type ApiErrorCode =
   | "ALTERNATIVE_INVALID"
   | "TICKET_ALREADY_RESOLVED"
   | "TICKET_CONFLICT"
+  | "IDEMPOTENCY_KEY_REUSED"
   | "INVALID_CREDENTIALS"
   | "RATE_LIMITED"
   | "UNAUTHORIZED"
@@ -125,6 +126,8 @@ export interface ProductsQuery {
 }
 
 export interface CreateTicketRequest {
+  /** UUID généré avant le premier envoi : un renvoi identique rend le même ticket. */
+  clientRequestId: string;
   storeId: number;
   requestedVariantId: number;
   associateName: string;

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ActiveRequests } from "@/components/ActiveRequests";
 import { AlternativeBanner } from "@/components/AlternativeBanner";
-import { useApp, useRealtime } from "@/components/AppProviders";
+import { useApp, useOutbox, useRealtime } from "@/components/AppProviders";
 import { useStaff } from "@/components/AuthProvider";
 import { CatalogFilters, useCatalogFilter, type CatalogFilter } from "@/components/CatalogFilters";
 import { ProductCard, type RequestState } from "@/components/ProductCard";
@@ -16,7 +16,6 @@ import { useAction } from "@/hooks/useAction";
 import {
   ApiClientError,
   cancelTicket,
-  createTicket,
   lookupProductByCode,
   respondToAlternative,
 } from "@/lib/api";
@@ -57,7 +56,7 @@ function FloorScreen() {
   const { profile, updateProfile, locale, t, toast, toastError } = useApp();
   const zoneSelectId = useId();
   const { tickets, products, loading, applyTicket, applyProduct, onTicketEvent } = useRealtime();
-  const requests = useAction();
+  const { queued, failed, send, dismiss } = useOutbox();
   const responses = useAction();
   const cancellations = useAction();
   const catalog = useCatalogFilter(products);
@@ -70,6 +69,8 @@ function FloorScreen() {
   /** Dernier statut vu, y compris après disparition du ticket de la file active. */
   const lastStatusById = useRef(new Map<number, Ticket["status"]>());
   const sentLockTimers = useRef(new Map<number, number>());
+  /** Du tap à la fin du verrou, sans attendre le rendu du bouton désactivé. */
+  const lockedVariants = useRef(new Set<number>());
 
   useEffect(() => {
     for (const ticket of tickets) lastStatusById.current.set(ticket.id, ticket.status);
@@ -101,43 +102,36 @@ function FloorScreen() {
     [name, onTicketEvent, products, t, toast],
   );
 
-  const { run: runRequest } = requests;
   const handleRequest = useCallback(
-    async (_product: Product, variant: Variant) => {
-      if (!isVariantRequestable(variant)) return;
-      const setState = (state: RequestState | null) =>
+    async (product: Product, variant: Variant) => {
+      if (!isVariantRequestable(variant) || lockedVariants.current.has(variant.id)) return;
+      lockedVariants.current.add(variant.id);
+      const setState = (state: RequestState) =>
+        setRequestStates((prev) => ({ ...prev, [variant.id]: state }));
+      const unlock = () => {
+        lockedVariants.current.delete(variant.id);
         setRequestStates((prev) => {
           const next = { ...prev };
-          if (state) next[variant.id] = state;
-          else delete next[variant.id];
+          delete next[variant.id];
           return next;
         });
+      };
 
       setState("sending");
-      const sent = await runRequest(variant.id, async () => {
-        const ticket = await createTicket({
-          storeId,
-          requestedVariantId: variant.id,
-          associateName: name,
-          zoneLabel: zone,
-        });
-        applyTicket(ticket);
-        toast("success", t("ticketSent", { number: formatTicketNumber(ticket.ticketNumber) }));
-      });
-      if (!sent) {
-        setState(null);
+      const outcome = await send(
+        { storeId, requestedVariantId: variant.id, associateName: name, zoneLabel: zone },
+        { productName: product.name, size: variant.size, color: variant.color },
+      );
+      if (outcome === "failed") {
+        unlock();
         return;
       }
-      setState("sent");
-      const previousTimer = sentLockTimers.current.get(variant.id);
-      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
-      const timer = window.setTimeout(() => {
-        sentLockTimers.current.delete(variant.id);
-        setState(null);
-      }, SENT_LOCK_MS);
-      sentLockTimers.current.set(variant.id, timer);
+      if (outcome === "queued") toast("info", t("requestSaved"));
+      if (outcome === "memory") toast("info", t("requestInMemory"));
+      setState(outcome === "sent" ? "sent" : "queued");
+      sentLockTimers.current.set(variant.id, window.setTimeout(unlock, SENT_LOCK_MS));
     },
-    [applyTicket, name, runRequest, storeId, t, toast, zone],
+    [name, send, storeId, t, toast, zone],
   );
 
   const handleRespond = (ticket: Ticket, accepted: boolean) =>
@@ -245,6 +239,9 @@ function FloorScreen() {
 
       <ActiveRequests
         tickets={tickets}
+        queued={queued}
+        failed={failed}
+        onDismissFailure={dismiss}
         associateName={name}
         isCancelling={cancellations.isBusy}
         onCancel={handleCancel}
