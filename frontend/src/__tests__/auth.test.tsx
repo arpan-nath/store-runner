@@ -205,13 +205,14 @@ describe("store and identity propagation", () => {
 
     await userEvent.selectOptions(screen.getByLabelText("Zone"), "Homme");
     await userEvent.click(await screen.findByRole("button", { name: /Demander .* taille 8,/ }));
+    expect(await screen.findByText("#017")).toBeInTheDocument();
     expect(createTicket).toHaveBeenCalledExactlyOnceWith({
       storeId: 2,
       requestedVariantId: 42,
       associateName: "Lina",
       zoneLabel: "Homme",
+      clientRequestId: expect.any(String),
     });
-    expect(await screen.findByText("#017")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Scanner" }));
     await userEvent.type(screen.getByLabelText("Code-barres ou SKU"), "123{Enter}");

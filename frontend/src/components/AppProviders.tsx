@@ -13,7 +13,9 @@ import {
 } from "react";
 import { AuthProvider, useAuth } from "@/components/AuthProvider";
 import { useStoreRealtime, type StoreRealtime } from "@/hooks/useStoreRealtime";
+import { useTicketOutbox, type TicketOutbox } from "@/hooks/useTicketOutbox";
 import { ApiClientError, isUnauthorized } from "@/lib/api";
+import { formatTicketNumber } from "@/lib/domain";
 import { errorLabel, translate, type Locale, type MessageKey, type MessageVars } from "@/lib/i18n";
 import {
   DEFAULT_PROFILE,
@@ -42,6 +44,7 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 const RealtimeContext = createContext<StoreRealtime | null>(null);
+const OutboxContext = createContext<TicketOutbox | null>(null);
 
 export function useApp(): AppContextValue {
   const value = useContext(AppContext);
@@ -52,6 +55,12 @@ export function useApp(): AppContextValue {
 export function useRealtime(): StoreRealtime {
   const value = useContext(RealtimeContext);
   if (!value) throw new Error("useRealtime must be used within AppProviders");
+  return value;
+}
+
+export function useOutbox(): TicketOutbox {
+  const value = useContext(OutboxContext);
+  if (!value) throw new Error("useOutbox must be used within AppProviders");
   return value;
 }
 
@@ -116,10 +125,24 @@ function AppShell({ children }: { children: ReactNode }) {
     [locale, profile, toast],
   );
 
+  const outbox = useTicketOutbox(
+    staff,
+    token,
+    realtime,
+    useMemo(
+      () => ({
+        sent: ({ ticketNumber }) =>
+          app.toast("success", app.t("ticketSent", { number: formatTicketNumber(ticketNumber) })),
+        failed: app.toastError,
+      }),
+      [app],
+    ),
+  );
+
   return (
     <AppContext.Provider value={app}>
       <RealtimeContext.Provider value={realtime}>
-        {children}
+        <OutboxContext.Provider value={outbox}>{children}</OutboxContext.Provider>
         <div
           role="status"
           aria-live="polite"

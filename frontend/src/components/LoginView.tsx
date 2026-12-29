@@ -9,6 +9,7 @@ import { useSubmit } from "@/hooks/useSubmit";
 import { isValidPin, MAX_PIN_LENGTH } from "@/lib/admin";
 import { ApiClientError, getStores, type ClientErrorCode } from "@/lib/api";
 import { errorLabel, roleLabel, type Locale } from "@/lib/i18n";
+import { hasUnsentRequests } from "@/lib/outboxStore";
 import type { StaffRole, StoreSummary } from "@/types/api";
 
 const DEMO_STORES = "MTL-01 / LAV-01";
@@ -49,6 +50,17 @@ function LoginScreen() {
   const [storesFailed, setStoresFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [pin, setPin] = useState("");
+  const [unsent, setUnsent] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void hasUnsentRequests().then((found) => {
+      if (!cancelled && found) setUnsent(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -127,6 +139,11 @@ function LoginScreen() {
       {expired && !error && (
         <p className="rounded-xl bg-amber-100 px-4 py-3 font-medium text-amber-950">
           {errorLabel(locale, "UNAUTHORIZED")}
+        </p>
+      )}
+      {unsent && (
+        <p className="rounded-xl bg-amber-100 px-4 py-3 font-medium text-amber-950">
+          {t("unsentRequests")}
         </p>
       )}
 
