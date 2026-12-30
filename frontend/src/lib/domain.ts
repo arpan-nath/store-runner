@@ -57,6 +57,29 @@ export function canProposeAlternative(status: TicketStatus): boolean {
   return status === "PENDING" || status === "ALTERNATIVE_DECLINED";
 }
 
+const CLAIMED: readonly TicketStatus[] = [
+  "FOUND",
+  "ALTERNATIVE_PROPOSED",
+  "ALTERNATIVE_ACCEPTED",
+  "ALTERNATIVE_DECLINED",
+  "OUT_OF_STOCK",
+  "COMPLETED",
+];
+
+/**
+ * Statut cité par le message d'un `409 TICKET_ALREADY_CLAIMED` : l'API ne le donne que là.
+ * `null` si le texte change ou cite un statut inconnu.
+ */
+export function claimedStatusIn(message: string): TicketStatus | null {
+  const words: string[] = message.match(/[A-Z_]+/g) ?? [];
+  return CLAIMED.find((status) => words.includes(status)) ?? null;
+}
+
+/** Clé de la demande d'origine, comparable à celle de la file d'envoi. */
+export function requestKey(ticket: Ticket): string | null {
+  return ticket.clientRequestId?.toLowerCase() ?? null;
+}
+
 /* ---------- Formatage ---------- */
 
 export function formatTicketNumber(n: number): string {

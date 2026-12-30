@@ -18,6 +18,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     getStores: vi.fn(),
     createTicket: vi.fn(),
     cancelTicket: vi.fn(),
+    cancelByClientRequest: vi.fn(),
   };
 });
 
@@ -43,6 +44,7 @@ async function loadApp() {
   // `resetModules` garde les modules simulés, avec leurs appels passés.
   vi.mocked(api.createTicket).mockReset();
   vi.mocked(api.cancelTicket).mockReset();
+  vi.mocked(api.cancelByClientRequest).mockReset();
   vi.mocked(api.getStores).mockResolvedValue({ items: [] });
   return {
     ...fixtures,
@@ -50,6 +52,7 @@ async function loadApp() {
     ...storage,
     createTicket: vi.mocked(api.createTicket),
     cancelTicket: vi.mocked(api.cancelTicket),
+    cancelByKey: vi.mocked(api.cancelByClientRequest),
     getProducts: vi.mocked(api.getProducts),
     getTickets: vi.mocked(api.getTickets),
     offline: () => fixtures.apiError(0, "NETWORK_ERROR"),
@@ -77,6 +80,7 @@ function fakeServer(app: App) {
         id: 200 + n,
         ticketNumber: n,
         requestedVariantId: body.requestedVariantId,
+        clientRequestId: body.clientRequestId,
       });
       tickets.set(body.clientRequestId, ticket);
       return ticket;
@@ -113,7 +117,7 @@ const tap = async (size = "8") =>
 const goOnline = () => act(async () => void window.dispatchEvent(new Event("online")));
 const settle = (ms = 50) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
 const queueIsEmpty = () => waitFor(async () => expect(await rows("queue")).toEqual([]));
-const requests = () => within(screen.getByRole("region", { name: "Demandes en cours" }));
+const requests = () => within(screen.getByRole("region", { name: /^(Demandes en cours|Active requests)$/ }));
 
 /** Repousse la relance automatique hors de portée du test. */
 function holdBackoff() {
@@ -539,6 +543,7 @@ describe("cancel and expiry on the floor", () => {
     await queueIsEmpty();
     expect(app.createTicket).not.toHaveBeenCalled();
     expect(app.cancelTicket).not.toHaveBeenCalled();
+    expect(app.cancelByKey).not.toHaveBeenCalled();
   });
 
   it("sends although the browser says offline, once the socket connects", async () => {
@@ -570,41 +575,196 @@ describe("cancel and expiry on the floor", () => {
     const ticket = app.makeTicket();
     let answer: (ticket: Ticket) => void = () => undefined;
     app.createTicket.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    app.cancelTicket.mockResolvedValue({ ...ticket, status: "CANCELLED" });
+    app.cancelByKey.mockImplementation(async (clientRequestId) => ({
+      clientRequestId,
+      outcome: "CANCELLED",
+      ticket: { ...ticket, status: "CANCELLED" },
+    }));
     await app.renderFloor();
     await tap();
     await waitFor(() => expect(app.createTicket).toHaveBeenCalled());
+    const key = app.createTicket.mock.calls[0]?.[0].clientRequestId;
     await userEvent.click(await requests().findByRole("button", CANCEL));
     expect(await requests().findByText("Annulation…")).toBeInTheDocument();
     expect(requests().queryByRole("button", CANCEL)).not.toBeInTheDocument();
 
-    await act(async () => answer(ticket));
+    await act(async () => answer({ ...ticket, clientRequestId: key ?? null }));
     expect(await screen.findByText("Demande #017 annulée")).toBeInTheDocument();
-    expect(app.cancelTicket).toHaveBeenCalledExactlyOnceWith(ticket.id, "Camille");
+    expect(app.cancelByKey).toHaveBeenCalledExactlyOnceWith(key);
+    expect(app.cancelTicket).not.toHaveBeenCalled();
     expect(app.createTicket).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(SENT)).not.toBeInTheDocument();
     await queueIsEmpty();
   });
 
-  it("says that the runner was faster, naming the item, and resyncs", async () => {
+  /** Demande créée sur le serveur, réponse perdue : la carte attend. */
+  async function renderLost() {
     holdBackoff();
-    app.createTicket.mockRejectedValueOnce(app.offline());
-    await app.renderFloor();
+    const server = fakeServer(app);
+    app.createTicket.mockImplementation(async (body) => {
+      await server.reply(body);
+      throw app.offline();
+    });
+    const view = await app.renderFloor();
     await tap();
     await screen.findByText(WAITING);
-    const taken = app.makeTicket({ status: "FOUND" });
-    app.createTicket.mockResolvedValue(taken);
+    const [ticket] = server.tickets.values();
+    app.createTicket.mockClear();
+    return { ...view, socket: view.socket, ticket: ticket as Ticket };
+  }
+  const card = () => requests().getByText("Air Max 90").closest("li") as HTMLElement;
+  const tapCancel = () => userEvent.click(requests().getByRole("button", CANCEL));
+
+  it.each([
+    [
+      "fr",
+      "Le ticket est déjà pris en charge par un runner (statut FOUND).",
+      "Air Max 90, taille 8, Noir : trop tard pour annuler, un runner a déjà pris la demande (statut : Trouvé).",
+    ],
+    [
+      "en",
+      "Le ticket est déjà pris en charge par un runner (statut ALTERNATIVE_PROPOSED).",
+      "Air Max 90, size 8, Noir: too late to cancel, a runner already took the request (status: Alternative proposed).",
+    ],
+    [
+      "fr",
+      "Refusé.",
+      "Air Max 90, taille 8, Noir : trop tard pour annuler, un runner a déjà pris la demande.",
+    ],
+  ] as const)("says that the runner was faster (%s, %j)", async (locale, message, text) => {
+    const { ticket } = await renderLost();
+    const taken: Ticket = { ...ticket, status: "FOUND" };
     app.getTickets.mockResolvedValue({ storeId: 1, status: "ACTIVE", items: [taken] });
-    app.cancelTicket.mockRejectedValue(app.apiError(409, "TICKET_CONFLICT"));
-    app.getProducts.mockClear();
-    await userEvent.click(requests().getByRole("button", CANCEL));
-    expect(
-      await screen.findByText("Air Max 90, taille 8, Noir : Le runner a déjà pris ce ticket."),
-    ).toBeInTheDocument();
+    app.cancelByKey.mockRejectedValue(app.apiError(409, "TICKET_ALREADY_CLAIMED", message));
+    act(() => app.saveProfile({ locale }));
+    await userEvent.click(
+      screen.getByRole("button", { name: /^(Annuler la demande|Cancel request)/ }),
+    );
+    expect(await screen.findByText(text)).toBeInTheDocument();
     await queueIsEmpty();
-    expect(await screen.findByText("#017")).toBeInTheDocument();
-    expect(screen.queryByText("Annulation…")).not.toBeInTheDocument();
-    await waitFor(() => expect(app.getProducts).toHaveBeenCalled());
+    expect(await screen.findByText("#001")).toBeInTheDocument(); // Relu par REST.
+    expect(screen.queryByText(/^(Annulation…|Cancelling…)$/)).not.toBeInTheDocument();
+    expect(app.createTicket).not.toHaveBeenCalled();
+  });
+
+  it.each(["waiting", "expired"])("drops a %s card once REST lists its ticket", async (state) => {
+    const { ticket, socket } = await renderLost();
+    if (state === "expired") {
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + 31 * 60_000);
+      await goOnline();
+      await requests().findByText("Expirée");
+    }
+    app.createTicket.mockClear();
+    app.getTickets.mockResolvedValue({ storeId: 1, status: "ACTIVE", items: [ticket] });
+    await act(async () => socket.onRejected());
+    expect(await requests().findByText("#001")).toBeInTheDocument();
+    expect(requests().getAllByText("Air Max 90")).toHaveLength(1);
+    expect(requests().queryByText(state === "expired" ? "Expirée" : WAITING)).toBeNull();
+    await queueIsEmpty();
+  });
+
+  it.each(["waiting", "expired"])("drops a %s card once the socket sends its ticket", async (state) => {
+    const { ticket, socket } = await renderLost();
+    if (state === "expired") {
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + 31 * 60_000);
+      await goOnline();
+      await requests().findByText("Expirée");
+    }
+    app.createTicket.mockClear();
+    act(() => socket.onTicket("TICKET_CREATED", ticket));
+    // Dès le rendu du ticket, sans attendre l'écriture sur l'appareil.
+    expect(requests().getByText("#001")).toBeInTheDocument();
+    expect(requests().getAllByText("Air Max 90")).toHaveLength(1);
+    expect(await screen.findAllByText("Demande #001 envoyée au runner")).toHaveLength(1);
+    await queueIsEmpty();
+    expect(app.createTicket).not.toHaveBeenCalled();
+  });
+
+  it("moves a pending cancellation to the ticket card, until CANCELLED arrives", async () => {
+    const { ticket, socket } = await renderLost();
+    app.cancelByKey.mockRejectedValue(app.apiError(503, "INTERNAL_ERROR"));
+    await tapCancel();
+    await waitFor(() => expect(app.cancelByKey).toHaveBeenCalledTimes(1));
+    act(() => socket.onTicket("TICKET_CREATED", ticket));
+    expect(requests().getAllByText("Air Max 90")).toHaveLength(1);
+    expect(within(card()).getByText("#001")).toBeInTheDocument();
+    expect(within(card()).getByRole("button", { name: /Annuler la demande #001/ })).toBeDisabled();
+    await settle();
+    expect(await rows("queue")).toHaveLength(1);
+
+    act(() => socket.onTicket("TICKET_UPDATED", { ...ticket, status: "CANCELLED" }));
+    expect(await screen.findByText("Demande #001 annulée")).toBeInTheDocument();
+    expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+    await queueIsEmpty();
+    expect(app.createTicket).not.toHaveBeenCalled();
+  });
+
+  it.each(["its own card", "the ticket card"])(
+    "offers exactly Retry and Remove once the cancellation gives up, on %s",
+    async (where) => {
+      const { ticket, socket } = await renderLost();
+      app.cancelByKey.mockRejectedValue(app.apiError(503, "INTERNAL_ERROR"));
+      await tapCancel();
+      await waitFor(() => expect(app.cancelByKey).toHaveBeenCalledTimes(1));
+      if (where === "the ticket card") {
+        act(() => socket.onTicket("TICKET_CREATED", ticket));
+      }
+      await settle();
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + 31 * 60_000);
+      await goOnline();
+      expect(await requests().findByText("Annulation non confirmée")).toBeInTheDocument();
+      expect(within(card()).getAllByRole("button").map((x) => x.textContent)).toEqual([
+        "Réessayer",
+        "Retirer",
+      ]);
+      expect(
+        screen.getByText(/^Air Max 90, taille 8, Noir : Annulation non confirmée/),
+      ).toBeInTheDocument(); // Aussi en toast, visible sur toutes les pages.
+      vi.mocked(Date.now).mockRestore();
+
+      app.cancelByKey.mockReset().mockImplementation(async (clientRequestId) => ({
+        clientRequestId,
+        outcome: "CANCELLED",
+        ticket: { ...ticket, status: "CANCELLED" },
+      }));
+      await userEvent.click(
+        within(card()).getByRole("button", {
+          name: "Réessayer l'annulation : Air Max 90, taille 8, Noir",
+        }),
+      );
+      expect(await screen.findByText("Demande #001 annulée")).toBeInTheDocument();
+      expect(app.cancelByKey).toHaveBeenCalledExactlyOnceWith(ticket.clientRequestId);
+      expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+      expect(app.createTicket).not.toHaveBeenCalled();
+    },
+  );
+
+  it("removes an unconfirmed cancellation, labelled in English", async () => {
+    await renderLost();
+    app.cancelByKey.mockRejectedValue(app.apiError(403, "FORBIDDEN"));
+    await tapCancel();
+    act(() => app.saveProfile({ locale: "en" }));
+    expect(await requests().findByText("Cancellation not confirmed")).toBeInTheDocument();
+    expect(requests().getByText("Your role doesn't allow this action.")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Remove cancellation: Air Max 90, size 8, Noir" }),
+    );
+    expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+    await queueIsEmpty();
+  });
+
+  it("drops the card without a toast when the replay says REQUEST_CANCELLED", async () => {
+    await renderLost();
+    app.createTicket.mockReset().mockRejectedValue(app.apiError(409, "REQUEST_CANCELLED"));
+    await goOnline();
+    await queueIsEmpty();
+    await waitFor(() => expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument());
+    expect(screen.queryByText("Échec de l'envoi")).not.toBeInTheDocument();
+    expect(screen.queryByText(/annulée|envoyée/)).not.toBeInTheDocument();
+    expect(await rows("failed")).toEqual([]);
   });
 
   it("offers exactly Resend and Remove once expired", async () => {

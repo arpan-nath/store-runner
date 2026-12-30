@@ -20,6 +20,7 @@ import {
   stockPatchFor,
   upsertTicket,
   type LiveTicket,
+  claimedStatusIn,
 } from "@/lib/domain";
 import type { TicketStatus } from "@/types/api";
 import { ALTERNATIVE, makeProduct, makeProposal, makeTicket, makeVariant } from "./fixtures";
@@ -248,5 +249,16 @@ describe("upsertProduct", () => {
     const [merged] = upsertProduct([known], makeProduct());
     expect(merged?.variants).toHaveLength(4);
     expect(merged?.variants[0]?.stockQuantity).toBe(0);
+  });
+});
+
+describe("claimedStatusIn", () => {
+  it.each([
+    ["Le ticket est déjà pris en charge par un runner (statut FOUND).", "FOUND"],
+    ["Ticket already claimed: ALTERNATIVE_PROPOSED", "ALTERNATIVE_PROPOSED"],
+    ["Le ticket est déjà pris en charge (statut ARCHIVED).", null],
+    ["", null],
+  ])("reads %j", (message, status) => {
+    expect(claimedStatusIn(message)).toBe(status);
   });
 });

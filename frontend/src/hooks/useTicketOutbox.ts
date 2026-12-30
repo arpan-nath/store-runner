@@ -4,14 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { StoreRealtime } from "@/hooks/useStoreRealtime";
 import { outboxOwner, startOutbox, type Outbox, type OutboxView } from "@/lib/outbox";
 import type { OutboxFailure, OutboxItem } from "@/lib/outboxStore";
-import type { StaffProfile, Ticket } from "@/types/api";
+import type { StaffProfile, Ticket, TicketStatus } from "@/types/api";
 
 export interface TicketOutbox extends OutboxView {
   /** Enregistre la demande sur l'appareil, puis l'envoie. N'échoue pas. */
   send: Outbox["send"];
   cancel: Outbox["cancel"];
+  cancelDelivered: Outbox["cancelDelivered"];
   resend: Outbox["resend"];
-  /** Masque un échec lu par l'associé. */
+  /** Masque un échec ou une annulation non confirmée, lus par l'associé. */
   dismiss: Outbox["dismiss"];
 }
 
@@ -19,7 +20,8 @@ export interface OutboxNotices {
   sent: (ticket: Ticket, item: OutboxItem) => void;
   failed: (failure: OutboxFailure) => void;
   cancelled: (item: OutboxItem, ticket: Ticket | null) => void;
-  taken: (item: OutboxItem) => void;
+  taken: (item: OutboxItem, status: TicketStatus | null) => void;
+  unconfirmed: (item: OutboxItem) => void;
 }
 
 const EMPTY: OutboxView = { queued: [], failed: [] };
@@ -32,7 +34,7 @@ export function useTicketOutbox(
   notify: OutboxNotices,
 ): TicketOutbox {
   const owner = staff && token ? outboxOwner(staff) : null;
-  const { connection, syncCount } = realtime;
+  const { connection, syncCount, tickets, onTicketEvent } = realtime;
   const [view, setView] = useState<OutboxView>(EMPTY);
   const outbox = useRef<Outbox | null>(null);
   const latest = useRef({ realtime, notify });
@@ -56,10 +58,9 @@ export function useTicketOutbox(
         if (ticket) latest.current.realtime.applyTicket(ticket);
         latest.current.notify.cancelled(item, ticket);
       },
-      onTaken: (item, ticket) => {
-        latest.current.realtime.applyTicket(ticket);
-        latest.current.notify.taken(item);
-      },
+      onTicket: (ticket) => latest.current.realtime.applyTicket(ticket),
+      onTaken: (item, status) => latest.current.notify.taken(item, status),
+      onUnconfirmed: (item) => latest.current.notify.unconfirmed(item),
       // Un refus rend le stock affiché douteux ; une livraison prouve que le réseau est revenu.
       onSettled: ({ failed }) => {
         const { syncFailed, resync } = latest.current.realtime;
@@ -73,6 +74,17 @@ export function useTicketOutbox(
       setView(EMPTY);
     };
   }, [owner, token]);
+
+  // Tickets actifs, quelle que soit leur source. `owner` et `token` : une file neuve les relit.
+  useEffect(() => {
+    if (owner !== null && token !== null) outbox.current?.observe(tickets);
+  }, [owner, tickets, token]);
+
+  // Un ticket annulé ou clos n'entre pas dans `tickets` : seul l'événement le montre.
+  useEffect(
+    () => onTicketEvent((_kind, ticket) => outbox.current?.observe([ticket])),
+    [onTicketEvent],
+  );
 
   useEffect(() => {
     if (connection !== "connected") return;
@@ -96,15 +108,16 @@ export function useTicketOutbox(
     if (outcome === "stopped") outbox.current?.flush();
     return outcome;
   }, []);
-  const cancel = useCallback<Outbox["cancel"]>(
-    async (id) => (await outbox.current?.cancel(id)) ?? null,
+  const cancel = useCallback<Outbox["cancel"]>(async (id) => outbox.current?.cancel(id), []);
+  const cancelDelivered = useCallback<Outbox["cancelDelivered"]>(
+    async (ticket, item) => outbox.current?.cancelDelivered(ticket, item),
     [],
   );
   const resend = useCallback<Outbox["resend"]>(async (id) => outbox.current?.resend(id), []);
   const dismiss = useCallback<Outbox["dismiss"]>((id) => outbox.current?.dismiss(id), []);
 
   return useMemo(
-    () => ({ ...view, send, cancel, resend, dismiss }),
-    [cancel, dismiss, resend, send, view],
+    () => ({ ...view, send, cancel, cancelDelivered, resend, dismiss }),
+    [cancel, cancelDelivered, dismiss, resend, send, view],
   );
 }

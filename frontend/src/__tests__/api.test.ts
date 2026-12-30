@@ -90,6 +90,13 @@ describe("REST client", () => {
       { associateName: "Camille" },
     ],
     [
+      "cancel by request key",
+      () => api.cancelByClientRequest("3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318"),
+      "POST",
+      "/tickets/by-client-request/3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318/cancel",
+      undefined,
+    ],
+    [
       "lookup",
       () => api.lookupProductByCode(1, "  NK AIR/90&8 "),
       "GET",

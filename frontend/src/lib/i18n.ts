@@ -57,6 +57,10 @@ const fr = {
   sendFailed: "Échec de l'envoi",
   cancelFailed: "Échec de l'annulation",
   cancelUnconfirmed: "Annulation non confirmée. Vérifiez la file avec le runner.",
+  unconfirmed: "Annulation non confirmée",
+  unconfirmedHint: "Vérifiez la file avec le runner.",
+  retryCancelLabel: "Réessayer l'annulation : {item}",
+  removeCancelLabel: "Retirer l'annulation : {item}",
   dismissFailure: "Compris",
   dismissFailureLabel: "Masquer l'échec : {product}, taille {size}, {color}",
   unsentRequests:
@@ -129,6 +133,9 @@ const fr = {
   cancelling: "Annulation…",
   ticketCancelled: "Demande {number} annulée",
   cancelConflict: "Le runner a déjà pris ce ticket.",
+  cancelClaimed: "trop tard pour annuler, un runner a déjà pris la demande.",
+  cancelClaimedStatus:
+    "trop tard pour annuler, un runner a déjà pris la demande (statut : {status}).",
 
   scan: "Scanner",
   scanTitle: "Scanner un article",
@@ -354,6 +361,10 @@ const en: Dictionary = {
   sendFailed: "Sending failed",
   cancelFailed: "Cancellation failed",
   cancelUnconfirmed: "Cancellation not confirmed. Check the queue with the runner.",
+  unconfirmed: "Cancellation not confirmed",
+  unconfirmedHint: "Check the queue with the runner.",
+  retryCancelLabel: "Try again to cancel: {item}",
+  removeCancelLabel: "Remove cancellation: {item}",
   dismissFailure: "Got it",
   dismissFailureLabel: "Dismiss failure: {product}, size {size}, {color}",
   unsentRequests:
@@ -426,6 +437,9 @@ const en: Dictionary = {
   cancelling: "Cancelling…",
   ticketCancelled: "Request {number} cancelled",
   cancelConflict: "The runner already claimed this ticket.",
+  cancelClaimed: "too late to cancel, a runner already took the request.",
+  cancelClaimedStatus:
+    "too late to cancel, a runner already took the request (status: {status}).",
 
   scan: "Scan",
   scanTitle: "Scan an item",
@@ -673,6 +687,8 @@ const errorLabels: Record<Locale, Record<ClientErrorCode, string>> = {
     TICKET_ALREADY_RESOLVED: "Cette demande est déjà clôturée.",
     TICKET_CONFLICT: "Cette demande vient d'être modifiée par quelqu'un d'autre.",
     IDEMPOTENCY_KEY_REUSED: "Cette demande n'a pas pu être confirmée. Vérifiez la file, puis refaites-la.",
+    REQUEST_CANCELLED: "Cette demande a été annulée.",
+    TICKET_ALREADY_CLAIMED: "Un runner a déjà pris cette demande.",
     INVALID_CREDENTIALS: "Code PIN incorrect",
     RATE_LIMITED: "Trop de tentatives, réessayez plus tard",
     UNAUTHORIZED: "Session expirée. Reconnectez-vous.",
@@ -698,6 +714,8 @@ const errorLabels: Record<Locale, Record<ClientErrorCode, string>> = {
     TICKET_ALREADY_RESOLVED: "This request is already closed.",
     TICKET_CONFLICT: "Someone else just changed this request.",
     IDEMPOTENCY_KEY_REUSED: "This request could not be confirmed. Check the queue, then send it again.",
+    REQUEST_CANCELLED: "This request was cancelled.",
+    TICKET_ALREADY_CLAIMED: "A runner already took this request.",
     INVALID_CREDENTIALS: "Incorrect PIN",
     RATE_LIMITED: "Too many attempts, try again later",
     UNAUTHORIZED: "Session expired. Sign in again.",

@@ -19,7 +19,12 @@ import {
   lookupProductByCode,
   respondToAlternative,
 } from "@/lib/api";
-import { formatTicketNumber, isVariantRequestable, resolveTicketVariant } from "@/lib/domain";
+import {
+  formatTicketNumber,
+  isVariantRequestable,
+  requestKey,
+  resolveTicketVariant,
+} from "@/lib/domain";
 import { zoneLabel } from "@/lib/i18n";
 import { FLOOR_ZONES } from "@/lib/storage";
 import type { Product, Ticket, Variant } from "@/types/api";
@@ -56,7 +61,7 @@ function FloorScreen() {
   const { profile, updateProfile, locale, t, toast, toastError } = useApp();
   const zoneSelectId = useId();
   const { tickets, products, loading, applyTicket, applyProduct, onTicketEvent } = useRealtime();
-  const { queued, failed, send, cancel, resend, dismiss } = useOutbox();
+  const { queued, failed, send, cancel, cancelDelivered, resend, dismiss } = useOutbox();
   const responses = useAction();
   const cancellations = useAction();
   const catalog = useCatalogFilter(products);
@@ -145,7 +150,17 @@ function FloorScreen() {
       );
     });
 
-  const handleCancel = (ticket: Ticket) =>
+  const handleCancel = (ticket: Ticket) => {
+    if (requestKey(ticket) !== null) {
+      const variant = resolveTicketVariant(ticket, "requested", products);
+      void cancelDelivered(ticket, {
+        productName: variant?.product.name ?? formatTicketNumber(ticket.ticketNumber),
+        size: variant?.size ?? "?",
+        color: variant?.color ?? "?",
+      });
+      return;
+    }
+    // Ancien ticket, créé sans clé : seul son identifiant permet de l'annuler.
     void cancellations.run(
       ticket.id,
       async () => {
@@ -154,11 +169,6 @@ function FloorScreen() {
       },
       (error) => (isCancelConflict(error) ? t("cancelConflict") : null),
     );
-
-  const handleCancelQueued = async (id: string) => {
-    const ticket = await cancel(id);
-    // Livrée entre l'affichage et le tap : l'annulation vise le ticket.
-    if (ticket) handleCancel(ticket);
   };
 
   const closeScanner = useCallback(() => {
@@ -247,8 +257,8 @@ function FloorScreen() {
         tickets={tickets}
         queued={queued}
         failed={failed}
-        onDismissFailure={dismiss}
-        onCancelQueued={(id) => void handleCancelQueued(id)}
+        onDismiss={dismiss}
+        onCancelQueued={(id) => void cancel(id)}
         onResend={(id) => void resend(id)}
         associateName={name}
         isCancelling={cancellations.isBusy}
