@@ -1275,7 +1275,7 @@ Tout `POST /tickets` ultérieur avec cette clé reçoit `409 REQUEST_CANCELLED` 
 }
 ```
 
-**Concurrence.** L'annulation et la création prennent d'abord le même verrou `stores` (§2.4), puis cherchent la clé. Si l'annulation passe la première, aucun ticket n'est créé et rien n'est diffusé. Si la création passe la première, le ticket existe brièvement, puis l'annulation le passe à `CANCELLED` et publie `TICKET_UPDATED` (`CANCELLED`). Si l'annulation est committée avant l'envoi du `TICKET_CREATED` ou du push « Nouveau ticket », cet envoi est omis. Sinon, `TICKET_CREATED` et le push partent avant le `TICKET_UPDATED` (`CANCELLED`) : une carte, un carillon ou un push bref a pu se produire. Un push envoyé ne peut pas être rappelé.
+**Concurrence.** L'annulation et la création prennent d'abord le même verrou `stores` (§2.4), puis cherchent la clé. Si l'annulation passe la première, aucun ticket n'est créé et rien n'est diffusé. Si la création passe la première, le ticket existe, puis l'annulation le passe à `CANCELLED` et publie `TICKET_UPDATED` (`CANCELLED`) ; aucun ticket ne reste actif. Si l'annulation est committée avant l'envoi du `TICKET_CREATED` ou du push « Nouveau ticket », cet envoi est omis. Sinon, `TICKET_CREATED` et le push partent avant le `TICKET_UPDATED` (`CANCELLED`) : une carte, un carillon ou un push a pu se produire pour un ticket ensuite annulé. Un push envoyé ne peut pas être rappelé.
 
 **Erreurs** : `400 VALIDATION_ERROR` (clé mal formée), `401 UNAUTHORIZED`, `403 FORBIDDEN` (`RUNNER`), `409 TICKET_ALREADY_CLAIMED`.
 
@@ -1409,7 +1409,7 @@ L'écran Associé retire immédiatement la variante des choix demandables. Le s�
 ### 5.5 Ordre et fiabilité
 
 - Publication **après commit** de la transaction REST.
-- Les événements d'un même ticket sont envoyés dans l'ordre de leurs commits : `TICKET_UPDATED` (`CANCELLED`) ne précède jamais le `TICKET_CREATED` du même ticket. Si le ticket est déjà `CANCELLED` quand son `TICKET_CREATED` doit partir, celui-ci est omis (§4.22). Par prudence, un statut terminal reste définitif pour le client.
+- Sur une même instance, les événements d'un même ticket sont envoyés dans l'ordre de leurs commits : `TICKET_UPDATED` (`CANCELLED`) ne précède jamais le `TICKET_CREATED` du même ticket. Si le ticket est déjà `CANCELLED` quand son `TICKET_CREATED` doit partir, celui-ci est omis (§4.22). Un `TICKET_CREATED` déjà parti avant l'annulation est suivi du `TICKET_UPDATED` (`CANCELLED`). Par prudence, un statut terminal reste définitif pour le client.
 - `/out-of-stock` émet d'abord `TICKET_UPDATED`, puis `INVENTORY_UPDATED`.
 - En cas de reconnexion, le client recharge `GET /tickets?status=ACTIVE` et `GET /products` : le WebSocket est un canal de fraîcheur, la REST reste la source de vérité.
 

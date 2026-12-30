@@ -1,10 +1,11 @@
 package com.storerunner.realtime;
 
 import com.storerunner.domain.TicketStatus;
-import com.storerunner.repository.TicketRepository;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.storerunner.web.dto.TicketResponse;
 import com.storerunner.web.dto.VariantResponse;
 import java.time.Clock;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,7 +25,7 @@ public class StoreEventPublisher {
 
     private final SimpMessagingTemplate messaging;
     private final Clock clock;
-    private final TicketRepository tickets;
+    private final JdbcTemplate jdbc;
 
     /**
      * Sérialise les envois des événements d'un même ticket. Deux requêtes simultanées publient chacune après
@@ -33,10 +34,10 @@ public class StoreEventPublisher {
      */
     private final ReentrantLock[] ticketLocks = new ReentrantLock[64];
 
-    public StoreEventPublisher(SimpMessagingTemplate messaging, Clock clock, TicketRepository tickets) {
+    public StoreEventPublisher(SimpMessagingTemplate messaging, Clock clock, JdbcTemplate jdbc) {
         this.messaging = messaging;
         this.clock = clock;
-        this.tickets = tickets;
+        this.jdbc = jdbc;
         for (int i = 0; i < ticketLocks.length; i++) {
             ticketLocks[i] = new ReentrantLock();
         }
@@ -90,9 +91,15 @@ public class StoreEventPublisher {
         });
     }
 
+    /**
+     * Lecture SQL directe : pendant {@code afterCommit}, le contexte de persistance de la transaction qui
+     * vient de committer est encore lié au thread, et {@code findById} renverrait l'entité en cache, encore
+     * {@code PENDING}, au lieu de l'état committé par l'annulation.
+     */
     private boolean cancelled(long ticketId) {
         try {
-            return tickets.findById(ticketId).map(t -> t.getStatus() == TicketStatus.CANCELLED).orElse(false);
+            List<String> status = jdbc.queryForList("SELECT status FROM tickets WHERE id = ?", String.class, ticketId);
+            return !status.isEmpty() && TicketStatus.CANCELLED.name().equals(status.getFirst());
         } catch (RuntimeException e) {
             // Dans le doute, publier : une demande envoyée doit arriver au backstore.
             log.error("Lecture du statut du ticket {} impossible avant publication", ticketId, e);

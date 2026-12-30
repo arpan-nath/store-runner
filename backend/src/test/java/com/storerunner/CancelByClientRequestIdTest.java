@@ -32,6 +32,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.flywaydb.core.Flyway;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -567,6 +569,50 @@ class CancelByClientRequestIdTest extends IntegrationTest {
 
         assertThat(events.typesForStore(storeId)).containsExactly("TICKET_CREATED");
         expectPushes(1);
+    }
+
+    @Autowired private com.storerunner.repository.TicketRepository ticketRepository;
+
+    /**
+     * Cause réelle de l'inversion observée en CI : la publication de la création a lieu dans {@code afterCommit}
+     * de la transaction de création, alors que son contexte de persistance est encore lié au thread. Le ticket y
+     * a été chargé (PENDING). Si l'annulation est committée entre le commit et cet {@code afterCommit}, la
+     * relecture du statut doit voir CANCELLED, pas l'entité en cache.
+     *
+     * <p>Reproduction : dans une transaction, le ticket est chargé puis la publication est enregistrée. Une
+     * synchronisation enregistrée avant elle s'exécute en premier dans {@code afterCommit} et annule le ticket
+     * depuis un autre thread (connexion distincte, commit réel).
+     */
+    @Test
+    void creationPublishedFromItsOwnAfterCommitSeesCancellationCommittedMeanwhile() throws Exception {
+        Reply created = create();
+        long ticketId = created.body().get("id").asLong();
+        var snapshot = snapshotOfCreation();
+        expectPushes(1);
+        pushes.clear();
+        events.clear();
+
+        tx.executeWithoutResult(status -> {
+            assertThat(ticketRepository.findById(ticketId).orElseThrow().getStatus()).isEqualTo(TicketStatus.PENDING);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        Future<?> other = pool.submit(() -> jdbc.update(
+                                "UPDATE tickets SET status = 'CANCELLED' WHERE id = ?", ticketId));
+                        other.get(10, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+            });
+            publisher.ticketCreated(snapshot);
+            pushNotifier.ticketCreated(snapshot);
+        });
+
+        assertThat(statusOf(ticketId)).isEqualTo("CANCELLED");
+        assertThat(events.forStore(storeId)).isEmpty();
+        expectPushes(0);
     }
 
     // --- migration V6 ---

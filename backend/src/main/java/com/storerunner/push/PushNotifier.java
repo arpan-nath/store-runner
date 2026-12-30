@@ -2,7 +2,7 @@ package com.storerunner.push;
 
 import com.storerunner.domain.PushRole;
 import com.storerunner.domain.TicketStatus;
-import com.storerunner.repository.TicketRepository;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.storerunner.domain.PushSubscription;
 import com.storerunner.repository.PushSubscriptionRepository;
 import com.storerunner.web.dto.TicketResponse;
@@ -32,14 +32,14 @@ public class PushNotifier {
     private final PushSubscriptionRepository subscriptions;
     private final PushSender sender;
     private final TaskExecutor executor;
-    private final TicketRepository tickets;
+    private final JdbcTemplate jdbc;
 
     public PushNotifier(PushSubscriptionRepository subscriptions, PushSender sender,
-            @Qualifier("pushExecutor") TaskExecutor executor, TicketRepository tickets) {
+            @Qualifier("pushExecutor") TaskExecutor executor, JdbcTemplate jdbc) {
         this.subscriptions = subscriptions;
         this.sender = sender;
         this.executor = executor;
-        this.tickets = tickets;
+        this.jdbc = jdbc;
     }
 
     /**
@@ -58,7 +58,9 @@ public class PushNotifier {
 
     private boolean cancelled(long ticketId) {
         try {
-            return tickets.findById(ticketId).map(t -> t.getStatus() == TicketStatus.CANCELLED).orElse(false);
+            // SQL direct : même raison que StoreEventPublisher, pas d'entité en cache.
+            List<String> status = jdbc.queryForList("SELECT status FROM tickets WHERE id = ?", String.class, ticketId);
+            return !status.isEmpty() && TicketStatus.CANCELLED.name().equals(status.getFirst());
         } catch (RuntimeException e) {
             log.error("Lecture du statut du ticket {} impossible avant notification", ticketId, e);
             return false;
