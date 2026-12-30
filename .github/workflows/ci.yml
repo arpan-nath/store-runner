@@ -96,3 +96,96 @@ jobs:
         if: steps.detect.outputs.present == 'true'
         working-directory: frontend
         run: npm run build
+
+  backend-mysql:
+    name: backend-mysql
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: store_runner_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      # Même mécanisme que les rejeux locaux sur MySQL 8.4 (application-test.yml).
+      TEST_DB_URL: jdbc:mysql://127.0.0.1:3306/store_runner_test?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectionTimeZone=UTC
+      TEST_DB_USERNAME: root
+      TEST_DB_PASSWORD: ""
+      TEST_DB_INIT_SQL: "SET time_zone = '+00:00'"
+      # MysqlCiGuardTest échoue si la suite retombe sur H2.
+      CI_REQUIRE_MYSQL: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
+      - name: Require CI_REQUIRE_MYSQL=true
+        run: |
+          echo "CI_REQUIRE_MYSQL=${CI_REQUIRE_MYSQL-<absente>}"
+          if [ "${CI_REQUIRE_MYSQL:-}" != "true" ]; then
+            echo "::error::CI_REQUIRE_MYSQL doit valoir exactement 'true' pour que MysqlCiGuardTest soit actif (valeur : '${CI_REQUIRE_MYSQL-<absente>}')."
+            exit 1
+          fi
+
+      - name: Show MySQL server version
+        run: |
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -e "SELECT VERSION() AS mysql_version;"
+
+      - name: Run backend tests on MySQL 8
+        working-directory: backend
+        run: |
+          set -o pipefail
+          mkdir -p target
+          mvn -B test | tee target/mysql-test.log
+
+      - name: Check Flyway ran on MySQL 8
+        working-directory: backend
+        run: |
+          grep -E "FlywayExecutor +: Database:" target/mysql-test.log || true
+          if ! grep -Eq "FlywayExecutor +: Database: jdbc:mysql://.*\(MySQL 8\." target/mysql-test.log; then
+            echo "::error::Flyway n'a pas migré une base MySQL 8."
+            exit 1
+          fi
+          if grep -Eq "FlywayExecutor +: Database: jdbc:h2:" target/mysql-test.log; then
+            echo "::error::Une migration Flyway a tourné sur H2 dans le job MySQL."
+            exit 1
+          fi
+          # Rapports XML surefire : un test ignoré (@Disabled) ne compte pas comme exécuté.
+          sed 's/^          //' <<'PY' | python3 -
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          failed = False
+          for cls in ("Sprint3MigrationTest", "IdempotentTicketCreateTest", "MysqlCiGuardTest"):
+              report = Path(f"target/surefire-reports/TEST-com.storerunner.{cls}.xml")
+              if not report.is_file():
+                  print(f"::error::{cls} : rapport surefire {report} absent (classe non exécutée).")
+                  failed = True
+                  continue
+              attrs = ET.parse(report).getroot().attrib
+              counts = {k: int(attrs.get(k, "0")) for k in ("tests", "skipped", "failures", "errors")}
+              print(f"{cls}: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+              if counts["tests"] <= 0 or counts["skipped"] != 0:
+                  print(f"::error::{cls} : attendu tests > 0 et skipped = 0 "
+                        f"(tests={counts['tests']}, skipped={counts['skipped']}).")
+                  failed = True
+              if counts["failures"] or counts["errors"]:
+                  print(f"::error::{cls} : failures={counts['failures']}, errors={counts['errors']}.")
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
