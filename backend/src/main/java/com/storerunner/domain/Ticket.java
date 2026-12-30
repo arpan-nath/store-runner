@@ -108,4 +108,8 @@ public class Ticket {
     public Instant getResolvedAt() {
         return resolvedAt;
     }
+
+    public String getClientRequestId() {
+        return clientRequestId;
+    }
 }

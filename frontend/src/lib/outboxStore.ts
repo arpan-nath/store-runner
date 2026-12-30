@@ -1,6 +1,9 @@
 import type { ClientErrorCode } from "@/lib/api";
 import type { CreateTicketRequest } from "@/types/api";
 
+/** Dernière cause d'attente : aucune réponse, ou réponse inexploitable du serveur. */
+export type WaitReason = "network" | "server";
+
 /** Demande conservée sur l'appareil. Ne contient jamais le jeton de session. */
 export interface OutboxItem {
   /** `clientRequestId` du corps. */
@@ -14,6 +17,17 @@ export interface OutboxItem {
   body: CreateTicketRequest;
   /** Affichage hors ligne, quand le catalogue est vide. */
   item: { productName: string; size: string; color: string };
+  /** Faux tant qu'aucun POST n'a pu partir. Absent (version précédente) : peut-être envoyée. */
+  attempted?: boolean;
+  /** L'associé a annulé, mais un ticket existe peut-être sur le serveur. */
+  cancelling?: boolean;
+  /** Échecs serveur depuis le dernier « Renvoyer » ; une coupure réseau ne compte pas. */
+  serverFailures?: number;
+  /** Prochain essai (ms), une fois la demande sortie de l'ordre d'envoi. */
+  retryAt?: number;
+  reason?: WaitReason;
+  /** « Renvoyer » : nouveau départ du délai d'expiration. */
+  resentAt?: string;
 }
 
 export interface OutboxFailure extends OutboxItem {
@@ -145,7 +159,7 @@ function parseItem(raw: string | null): OutboxItem | null {
 }
 
 function readFallback(store: StoreName): OutboxItem[] {
-  const items: OutboxItem[] = [...memory[store].values()];
+  const items: OutboxItem[] = [];
   try {
     const { localStorage } = window;
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -157,7 +171,8 @@ function readFallback(store: StoreName): OutboxItem[] {
   } catch {
     // Stockage bloqué : il reste la mémoire.
   }
-  return items;
+  // En dernier : une copie en mémoire suit un refus d'écriture, elle est plus récente.
+  return [...items, ...memory[store].values()];
 }
 
 /** Une clé par demande : deux onglets ne s'écrasent pas. Vrai si l'écriture survit à l'onglet. */
@@ -166,6 +181,7 @@ function writeFallback(store: "failed", item: OutboxFailure): boolean;
 function writeFallback(store: StoreName, item: OutboxItem | OutboxFailure): boolean {
   try {
     window.localStorage.setItem(fallbackKey(store, item.id), JSON.stringify(item));
+    memory[store].delete(item.id);
     return true;
   } catch {
     (memory[store] as Map<string, OutboxItem>).set(item.id, item);
@@ -197,6 +213,69 @@ export async function putQueued(item: OutboxItem): Promise<boolean> {
   }
 }
 
+/**
+ * Une copie de repli suit un refus d'IndexedDB : elle est plus récente que la ligne.
+ * Un drapeau levé d'un côté ou de l'autre reste levé.
+ */
+function combine(row: OutboxItem, copy: OutboxItem | undefined): OutboxItem {
+  if (!copy) return row;
+  return {
+    ...row,
+    ...copy,
+    attempted: row.attempted !== false || copy.attempted !== false,
+    cancelling: row.cancelling === true || copy.cancelling === true,
+  };
+}
+
+export interface OutboxUpdate {
+  /** `null` : la demande n'était plus dans la file. */
+  before: OutboxItem | null;
+  after: OutboxItem | null;
+}
+
+/**
+ * Lit, modifie et réécrit une demande dans une seule transaction ; `change` rend `null` pour
+ * la supprimer. Une demande déjà supprimée n'est jamais recréée. N'échoue jamais : si
+ * IndexedDB ne répond pas, `known` est copiée dans le repli et compte comme déjà envoyée.
+ */
+export async function updateQueued(
+  known: OutboxItem,
+  change: (item: OutboxItem) => OutboxItem | null,
+): Promise<OutboxUpdate> {
+  const { id } = known;
+  const findCopy = () => readFallback("queue").findLast((x) => x.id === id);
+  let inDatabase: OutboxUpdate = { before: null, after: null };
+  let unreadable = false;
+  try {
+    inDatabase = await transact("readwrite", (tx) => {
+      const store = tx.objectStore("queue");
+      const row = store.get(id) as IDBRequest<OutboxItem | undefined>;
+      let update: OutboxUpdate = { before: null, after: null };
+      row.onsuccess = () => {
+        if (!row.result) return;
+        const before = combine(row.result, findCopy());
+        const after = change(before);
+        update = { before, after };
+        if (after === null) store.delete(id);
+        else if (after !== row.result) store.put(after);
+      };
+      return () => update;
+    });
+  } catch {
+    unreadable = getFactory() !== null;
+  }
+  if (inDatabase.before) {
+    removeFallback("queue", id);
+    return inDatabase;
+  }
+  const before = findCopy() ?? (unreadable ? { ...known, attempted: true } : null);
+  if (!before) return { before: null, after: null };
+  const after = change(before);
+  if (after === null) removeFallback("queue", id);
+  else writeFallback("queue", after);
+  return { before, after };
+}
+
 export function isMemoryOnly(id: string): boolean {
   return memory.queue.has(id);
 }
@@ -218,8 +297,10 @@ export async function readOutbox(owner: string): Promise<OutboxContent> {
     [...new Map([...fallback, ...items].map((x) => [x.id, x])).values()]
       .filter((x) => x.owner === owner)
       .sort((a, b) => a.order - b.order);
+  const copies = readFallback("queue");
+  const rows = stored[0].map((row) => combine(row, copies.findLast((x) => x.id === row.id)));
   return {
-    queued: merge(readFallback("queue"), stored[0]),
+    queued: merge(copies, rows),
     failed: merge(readFallback("failed") as OutboxFailure[], stored[1]),
     complete,
   };
