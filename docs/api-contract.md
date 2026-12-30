@@ -22,7 +22,7 @@ Contrat partagé Backend / Frontend. Les noms de champs JSON sont en **camelCase
 | `product_id` | `productId` |
 | `subscriber_name` | `subscriberName` |
 | `is_active` | `isActive` |
-| `client_request_id` | `clientRequestId` (requête de §4.6 uniquement, jamais renvoyé) |
+| `client_request_id` | `clientRequestId` (`null` si la demande n'en portait pas) |
 
 `staff_members.pin_hash` n'est jamais exposé.
 
@@ -69,7 +69,9 @@ Toute erreur HTTP renvoie :
 | 409 | `ALTERNATIVE_INVALID` | Alternative hors produit, identique à la variante demandée, ou magasin différent |
 | 409 | `TICKET_ALREADY_RESOLVED` | Action sur un ticket terminal (`OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`) |
 | 409 | `TICKET_CONFLICT` | Annulation (`/cancel`) d'un ticket qui n'est plus `PENDING` |
+| 409 | `TICKET_ALREADY_CLAIMED` | Annulation par `clientRequestId` d'un ticket qui n'est plus `PENDING` ni `CANCELLED` (§4.22) |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | `clientRequestId` déjà utilisé dans ce magasin pour une demande au contenu différent (§4.6) |
+| 409 | `REQUEST_CANCELLED` | `POST /tickets` avec un `clientRequestId` annulé avant l'arrivée de la demande (§4.6, §4.22) |
 | 409 | `STAFF_NAME_EXISTS` | Nom déjà pris dans le magasin (sans tenir compte de la casse) |
 | 409 | `PIN_ALREADY_IN_USE` | PIN déjà utilisé par un membre actif du magasin |
 | 409 | `LAST_MANAGER_REQUIRED` | Désactivation ou rétrogradation du dernier `MANAGER` actif |
@@ -173,7 +175,7 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
                                      COMPLETED
 ```
 
-`CANCELLED` n'est atteignable que depuis `PENDING`, via `/cancel` (§4.13). Un ticket `CANCELLED` est terminal.
+`CANCELLED` n'est atteignable que depuis `PENDING`, via `/cancel` (§4.13) ou l'annulation par `clientRequestId` (§4.22). Un ticket `CANCELLED` est terminal.
 
 **Limite.** Dès qu'un runner a répondu, l'annulation n'est plus possible : un ticket abandonné ensuite (`FOUND`, proposition en cours) reste `ACTIVE` jusqu'à une action Runner / Associé prévue par cette machine.
 
@@ -193,11 +195,11 @@ Terminaux (hors file active) : `OUT_OF_STOCK`, `COMPLETED`, `CANCELLED`.
 | `POST .../alternative-response` `{ "accepted": true }` | `ALTERNATIVE_PROPOSED` | `ALTERNATIVE_ACCEPTED` | Recontrôle stock de l'alternative |
 | `POST .../alternative-response` `{ "accepted": false }` | `ALTERNATIVE_PROPOSED` | `ALTERNATIVE_DECLINED` | `alternativeVariantId` conservé pour l'historique |
 | `POST .../complete` | `FOUND` | `COMPLETED` | `resolvedAt` renseigné |
-| `POST .../cancel` | `PENDING` | `CANCELLED` | `resolvedAt` renseigné ; stock inchangé |
+| `POST .../cancel`, `POST /tickets/by-client-request/{clientRequestId}/cancel` | `PENDING` | `CANCELLED` | `resolvedAt` renseigné ; stock inchangé |
 
 ### 3.2 Transitions interdites (extrait)
 
-Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal), **sauf** le retry idempotent de la même action décrit en §3.3, et `/cancel` dont tout refus renvoie `409 TICKET_CONFLICT`.
+Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si le ticket est déjà terminal), **sauf** le retry idempotent de la même action décrit en §3.3, `/cancel` dont tout refus renvoie `409 TICKET_CONFLICT`, et l'annulation par `clientRequestId` dont tout refus renvoie `409 TICKET_ALREADY_CLAIMED` (§4.22).
 
 | Depuis | Action | Résultat |
 | --- | --- | --- |
@@ -218,6 +220,7 @@ Toute transition absente du tableau §3.1 est interdite et renvoie `409 INVALID_
 | `CANCELLED` | `/cancel` | retry idempotent §3.3 → `200` |
 | `CANCELLED` | autre action | `TICKET_ALREADY_RESOLVED` |
 | tout statut sauf `PENDING` et `CANCELLED` | `/cancel` | `TICKET_CONFLICT` |
+| tout statut sauf `PENDING` et `CANCELLED` | annulation par `clientRequestId` (§4.22) | `TICKET_ALREADY_CLAIMED` |
 
 `/complete` n'est autorisé que depuis `FOUND` : le runner doit d'abord confirmer « J'ai l'item ».
 
@@ -232,7 +235,7 @@ Deux actions simultanées sur le même ticket (ex. `/found` contre `/out-of-stoc
    `UPDATE tickets SET status = :cible, … WHERE id = :id AND status = :statutLu`.
 3. Si `0` ligne est mise à jour, un autre acteur a gagné la course. Relire le ticket :
    - s'il est déjà dans l'état cible de **la même action**, répondre `200` avec l'état courant (retry idempotent, pas de second effet de bord, pas de second événement WebSocket) ;
-   - sinon répondre `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si l'état relu est terminal ; `409 TICKET_CONFLICT` pour `/cancel`).
+   - sinon répondre `409 INVALID_TICKET_TRANSITION` (ou `409 TICKET_ALREADY_RESOLVED` si l'état relu est terminal ; `409 TICKET_CONFLICT` pour `/cancel`, `409 TICKET_ALREADY_CLAIMED` pour l'annulation par `clientRequestId`).
 
 Pas de colonne `version` en v1 : le statut lu fait office de jeton de concurrence. Un test Backend de concurrence (`/found` vs `/out-of-stock` sur le même ticket) est obligatoire.
 
@@ -245,7 +248,7 @@ Retry identique après timeout réseau :
 | `/propose-alternative` | `ALTERNATIVE_PROPOSED` avec le même `alternativeVariantId` | `200` ticket courant |
 | `/alternative-response` | `ALTERNATIVE_ACCEPTED` ou `ALTERNATIVE_DECLINED` selon `accepted` | `200` ticket courant |
 | `/complete` | `COMPLETED` | `200` ticket courant |
-| `/cancel` | `CANCELLED` | `200` ticket courant |
+| `/cancel`, annulation par `clientRequestId` | `CANCELLED` | `200` ticket courant |
 
 ---
 
@@ -444,6 +447,7 @@ Tri : `createdAt` croissant (plus ancien en premier, ordre KDS).
       "createdAt": "2026-12-26T02:10:00.000Z",
       "updatedAt": "2026-12-26T02:10:00.000Z",
       "resolvedAt": null,
+      "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318",
       "requestedVariant": {
         "id": 42,
         "productId": 10,
@@ -470,6 +474,8 @@ Tri : `createdAt` croissant (plus ancien en premier, ordre KDS).
 ```
 
 `requestedVariant` et `alternativeVariant` sont des vues dénormalisées pour l'affichage KDS (évite un second aller-retour). Les identifiants restent la source de vérité.
+
+`clientRequestId` est la clé envoyée à la création (§4.6), en minuscules. Le champ est toujours présent, `null` si la demande n'en portait pas.
 
 **Erreurs** : `400 VALIDATION_ERROR` (`status` inconnu), `404 STORE_NOT_FOUND`.
 
@@ -516,15 +522,17 @@ Après une création (`201`) : événement WebSocket ticket `TICKET_CREATED` et 
 | jamais accepté | — | `201`, nouveau ticket |
 | déjà accepté | identique | `200`, même `id` et même `ticketNumber` ; ni événement, ni push, ni garde-fou stock |
 | déjà accepté | différent | `409 IDEMPOTENCY_KEY_REUSED`, ticket d'origine inchangé |
+| annulé avant la création (§4.22) | — | `409 REQUEST_CANCELLED` ; ni ticket, ni événement, ni push, ni garde-fou stock |
 
 - Contenu comparé : `requestedVariantId`, `associateName` et `zoneLabel`, au caractère près, sur les valeurs **effectives** (celles qui sont stockées). Un `associateName` omis équivaut donc au `name` du JWT envoyé explicitement. Si un autre membre se connecte entre les deux envois, un `associateName` omis change de valeur : `409`.
 - Le rejeu renvoie `200` même si la variante est devenue indisponible ou si le ticket a changé d'état (y compris terminal).
 - La clé est propre au magasin : la même clé dans un autre magasin désigne une autre demande.
+- `409 REQUEST_CANCELLED` est définitif : le client retire la demande de sa file. Un ticket créé puis annulé suit la règle du rejeu (`200`, `status = CANCELLED`).
 - Une demande refusée (`4xx`) ne consomme pas la clé.
 - Format : seule une chaîne JSON 8-4-4-4-12 est acceptée. Nombre, booléen, chaîne vide, accolades ou UUID sans tirets → `400 VALIDATION_ERROR`. La clé est stockée et comparée en minuscules.
 - Envois simultanés avec la même clé : un seul `201`, les autres reçoivent `200` ou `409` selon leur contenu. La clé est recherchée sous le verrou `stores`, avant le verrou de la variante ; `uk_tickets_store_client_request` tranche en dernier recours, puis le ticket du gagnant est relu dans une nouvelle transaction.
 
-**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 IDEMPOTENCY_KEY_REUSED`.
+**Erreurs** : `400 VALIDATION_ERROR`, `404 STORE_NOT_FOUND`, `404 VARIANT_NOT_FOUND`, `409 VARIANT_OUT_OF_STOCK`, `409 IDEMPOTENCY_KEY_REUSED`, `409 REQUEST_CANCELLED`.
 
 ---
 
@@ -588,7 +596,8 @@ Action Runner : « Je n'ai pas l'item ». Effet de bord atomique §2.2.
     "runnerName": "Alex",
     "createdAt": "2026-12-26T02:10:00.000Z",
     "updatedAt": "2026-12-26T02:12:00.000Z",
-    "resolvedAt": "2026-12-26T02:12:00.000Z"
+    "resolvedAt": "2026-12-26T02:12:00.000Z",
+    "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318"
   },
   "variant": {
     "id": 42,
@@ -1181,6 +1190,95 @@ Import appliqué : un événement `INVENTORY_UPDATED` par variante créée ou mi
 
 **Erreurs** : `400 VALIDATION_ERROR` (corps absent, `items` vide ou de plus de 2000 lignes, `mode` inconnu, type JSON incorrect sur une ligne), `401 UNAUTHORIZED`, `403 FORBIDDEN`. Exceptionnellement, `409 PRODUCT_SKU_EXISTS` ou `409 VARIANT_CONFLICT` si seule la base détecte un doublon (« ß » et « ss ») : rien n'est écrit.
 
+### 4.22 `POST /api/v1/tickets/by-client-request/{clientRequestId}/cancel`
+
+Annulation d'une demande par la clé que le téléphone a générée (§4.6). Utilisable même si la demande est encore en file sur le téléphone, ou si sa réponse s'est perdue : l'annulation peut arriver **avant** le `POST /tickets`.
+
+`ASSOCIATE` et `MANAGER`. Le magasin est celui du JWT ; la même clé dans un autre magasin désigne une autre demande. Aucun corps n'est requis, un corps éventuel est ignoré.
+
+| Paramètre | Règles |
+| --- | --- |
+| `clientRequestId` | UUID au format 8-4-4-4-12, casse indifférente ; renvoyé en minuscules |
+
+| État dans ce magasin | Réponse | Événement |
+| --- | --- | --- |
+| Ticket `PENDING` | `200`, `outcome = CANCELLED` ; le ticket passe à `CANCELLED` | `TICKET_UPDATED` |
+| Ticket déjà `CANCELLED` (par cet endpoint ou §4.13) | `200`, `outcome = CANCELLED` | aucun |
+| Ticket dans tout autre statut | `409 TICKET_ALREADY_CLAIMED`, ticket inchangé | aucun |
+| Aucun ticket | `200`, `outcome = CANCELLED_BEFORE_CREATION` ; la clé est mémorisée comme annulée | aucun |
+
+Aucun cas n'envoie de notification push. Répéter l'appel donne la même réponse, tant qu'aucune autre action ne change le ticket.
+
+**Réponse `200`**, ticket annulé (`ticket` : même forme qu'un élément de §4.5) :
+
+```json
+{
+  "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318",
+  "outcome": "CANCELLED",
+  "ticket": {
+    "id": 100,
+    "storeId": 1,
+    "ticketNumber": 17,
+    "requestedVariantId": 42,
+    "alternativeVariantId": null,
+    "associateName": "Camille",
+    "zoneLabel": "Femme",
+    "status": "CANCELLED",
+    "runnerName": null,
+    "createdAt": "2026-12-26T02:10:00.000Z",
+    "updatedAt": "2026-12-26T02:11:00.000Z",
+    "resolvedAt": "2026-12-26T02:11:00.000Z",
+    "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318",
+    "requestedVariant": {
+      "id": 42,
+      "productId": 10,
+      "variantSku": "NK-AIR-MAX-90-8-BLK",
+      "size": "8",
+      "color": "Noir",
+      "stockQuantity": 2,
+      "isAvailable": true,
+      "locationCode": "B-12",
+      "updatedAt": "2026-12-26T01:00:00.000Z",
+      "product": {
+        "id": 10,
+        "sku": "NK-AIR-MAX-90",
+        "name": "Air Max 90",
+        "brand": "Nike",
+        "category": "chaussures",
+        "imageUrl": "https://cdn.example/air-max-90.jpg"
+      }
+    },
+    "alternativeVariant": null
+  }
+}
+```
+
+**Réponse `200`**, demande annulée avant son arrivée (`ticket` est présent et vaut `null`) :
+
+```json
+{
+  "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318",
+  "outcome": "CANCELLED_BEFORE_CREATION",
+  "ticket": null
+}
+```
+
+Tout `POST /tickets` ultérieur avec cette clé reçoit `409 REQUEST_CANCELLED` (§4.6).
+
+**Réponse `409`**, un runner a déjà répondu ; le message contient le statut courant :
+
+```json
+{
+  "code": "TICKET_ALREADY_CLAIMED",
+  "message": "Le ticket est déjà pris en charge par un runner (statut FOUND).",
+  "timestamp": "2026-12-26T02:12:00.000Z"
+}
+```
+
+**Concurrence.** L'annulation et la création prennent d'abord le même verrou `stores` (§2.4), puis cherchent la clé. Si l'annulation passe la première, aucun ticket n'est créé et rien n'est diffusé. Si la création passe la première, le ticket existe, puis l'annulation le passe à `CANCELLED` et publie `TICKET_UPDATED` (`CANCELLED`) ; aucun ticket ne reste actif. Si l'annulation est committée avant l'envoi du `TICKET_CREATED` ou du push « Nouveau ticket », cet envoi est omis. Sinon, `TICKET_CREATED` et le push partent avant le `TICKET_UPDATED` (`CANCELLED`) : une carte, un carillon ou un push a pu se produire pour un ticket ensuite annulé. Un push envoyé ne peut pas être rappelé.
+
+**Erreurs** : `400 VALIDATION_ERROR` (clé mal formée), `401 UNAUTHORIZED`, `403 FORBIDDEN` (`RUNNER`), `409 TICKET_ALREADY_CLAIMED`.
+
 ---
 
 ## 5. Contrat WebSocket STOMP
@@ -1229,7 +1327,7 @@ Tous les messages ont la même enveloppe. `payload` reprend les objets REST (mê
 | `type` | Déclencheur | `payload` |
 | --- | --- | --- |
 | `TICKET_CREATED` | `POST /tickets` | objet ticket §4.5 |
-| `TICKET_UPDATED` | `found`, `out-of-stock`, `propose-alternative`, `alternative-response`, `complete`, `cancel` | objet ticket §4.5 |
+| `TICKET_UPDATED` | `found`, `out-of-stock`, `propose-alternative`, `alternative-response`, `complete`, `cancel`, annulation par `clientRequestId` (§4.22) | objet ticket §4.5 |
 
 Exemple `TICKET_CREATED` :
 
@@ -1251,6 +1349,7 @@ Exemple `TICKET_CREATED` :
     "createdAt": "2026-12-26T02:10:00.000Z",
     "updatedAt": "2026-12-26T02:10:00.000Z",
     "resolvedAt": null,
+    "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318",
     "requestedVariant": {
       "id": 42,
       "productId": 10,
@@ -1310,6 +1409,7 @@ L'écran Associé retire immédiatement la variante des choix demandables. Le s�
 ### 5.5 Ordre et fiabilité
 
 - Publication **après commit** de la transaction REST.
+- Sur une même instance, les événements d'un même ticket sont envoyés dans l'ordre de leurs commits : `TICKET_UPDATED` (`CANCELLED`) ne précède jamais le `TICKET_CREATED` du même ticket. Si le ticket est déjà `CANCELLED` quand son `TICKET_CREATED` doit partir, celui-ci est omis (§4.22). Un `TICKET_CREATED` déjà parti avant l'annulation est suivi du `TICKET_UPDATED` (`CANCELLED`). Par prudence, un statut terminal reste définitif pour le client.
 - `/out-of-stock` émet d'abord `TICKET_UPDATED`, puis `INVENTORY_UPDATED`.
 - En cas de reconnexion, le client recharge `GET /tickets?status=ACTIVE` et `GET /products` : le WebSocket est un canal de fraîcheur, la REST reste la source de vérité.
 
@@ -1348,7 +1448,8 @@ L'écran Associé retire immédiatement la variante des choix demandables. Le s�
   "runnerName": null,
   "createdAt": "2026-12-26T02:10:00.000Z",
   "updatedAt": "2026-12-26T02:10:00.000Z",
-  "resolvedAt": null
+  "resolvedAt": null,
+  "clientRequestId": "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318"
 }
 ```
 
@@ -1434,7 +1535,7 @@ Le magasin visé doit être celui du JWT, y compris pour un `MANAGER`.
 | `PATCH /variants/{id}/stock` | — | ✓ | ✓ |
 | `GET /tickets` | ✓ | ✓ | ✓ |
 | `POST /tickets` | ✓ | — | ✓ |
-| `POST /tickets/{id}/cancel`, `/alternative-response` | ✓ | — | ✓ |
+| `POST /tickets/{id}/cancel`, `/alternative-response`, `POST /tickets/by-client-request/{clientRequestId}/cancel` | ✓ | — | ✓ |
 | `POST /tickets/{id}/found`, `/out-of-stock`, `/propose-alternative`, `/complete` | — | ✓ | ✓ |
 | `GET /push/vapid-public-key` | ✓ | ✓ | ✓ |
 | `POST /push/subscribe` | `role = ASSOCIATE` | `role = RUNNER` | ✓ |
