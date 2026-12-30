@@ -768,7 +768,16 @@ describe("cancel and expiry on the floor", () => {
       await tapCancel();
       await waitFor(() => expect(app.cancelByKey).toHaveBeenCalledTimes(1));
       act(() => app.saveProfile({ locale }));
-      if (where === "the ticket card") act(() => socket.onTicket("TICKET_CREATED", ticket));
+      if (where === "the ticket card") {
+        // Une resynchronisation après le refus doit retrouver le même ticket.
+        app.getTickets.mockImplementation(async (storeId, status) => ({
+          storeId,
+          status: status ?? "ACTIVE",
+          items: status === "ACTIVE" ? [ticket] : [],
+        }));
+        act(() => socket.onTicket("TICKET_CREATED", ticket));
+        await requests().findByText("#001");
+      }
       await settle();
       if (end === "expired") {
         expect(screen.queryByText(text)).not.toBeInTheDocument(); // Encore en cours.
@@ -777,8 +786,15 @@ describe("cancel and expiry on the floor", () => {
         await goOnline();
       }
       expect(await requests().findByText(text)).toBeVisible();
-      expect(within(card()).queryAllByText("#001")).toHaveLength(where === "the ticket card" ? 1 : 0);
-      expect(within(card()).getByRole("button", { name: remove })).toHaveAccessibleDescription(text);
+      await waitFor(() => {
+        expect(within(card()).queryAllByText("#001")).toHaveLength(
+          where === "the ticket card" ? 1 : 0,
+        );
+        expect(within(card()).getByText(text)).toBeVisible();
+        expect(within(card()).getByRole("button", { name: remove })).toHaveAccessibleDescription(
+          text,
+        );
+      });
     });
   });
 
