@@ -72,13 +72,20 @@ export class ApiClientError extends Error {
   readonly code: ClientErrorCode;
   readonly status: number;
   readonly timestamp: string;
+  /** Réponse reçue, mais pas écrite par l'API : page HTML ou corps vide d'un proxy. */
+  readonly foreign: boolean;
 
-  constructor(status: number, body: { code: ClientErrorCode; message: string; timestamp: string }) {
+  constructor(
+    status: number,
+    body: { code: ClientErrorCode; message: string; timestamp: string },
+    foreign = false,
+  ) {
     super(body.message);
     this.name = "ApiClientError";
     this.status = status;
     this.code = body.code;
     this.timestamp = body.timestamp;
+    this.foreign = foreign;
   }
 }
 
@@ -146,6 +153,7 @@ async function request<T>(
 
   let response: Response;
   let payload: unknown;
+  let received = false;
   try {
     response = await fetch(buildUrl(path, options.query), {
       method,
@@ -154,13 +162,19 @@ async function request<T>(
       headers,
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
-    payload = parseBody(await response.text(), response.status, options.allowEmpty);
+    const text = await response.text();
+    received = true;
+    payload = parseBody(text, response.status, options.allowEmpty);
   } catch (cause) {
-    throw new ApiClientError(0, {
-      code: "NETWORK_ERROR",
-      message: cause instanceof Error ? cause.message : "Network error",
-      timestamp: new Date().toISOString(),
-    });
+    throw new ApiClientError(
+      0,
+      {
+        code: "NETWORK_ERROR",
+        message: cause instanceof Error ? cause.message : "Network error",
+        timestamp: new Date().toISOString(),
+      },
+      received,
+    );
   }
 
   if (!response.ok) {
@@ -181,13 +195,14 @@ async function request<T>(
             message: `HTTP ${response.status}`,
             timestamp: new Date().toISOString(),
           },
+      !isApiError(payload),
     );
   }
   return payload as T;
 }
 
-export function getHealth(): Promise<HealthResponse> {
-  return request("GET", "/health", { isPublic: true });
+export function getHealth(timeoutMs?: number): Promise<HealthResponse> {
+  return request("GET", "/health", { isPublic: true, timeoutMs });
 }
 
 export function getStores(): Promise<StoresResponse> {

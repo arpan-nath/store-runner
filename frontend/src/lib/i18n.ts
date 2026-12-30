@@ -43,15 +43,27 @@ const fr = {
   sent: "Envoyé",
   queued: "Enregistré",
   waitingNetwork: "En attente de réseau",
+  waitingServer: "Serveur indisponible, nouvel essai…",
+  expired: "Expirée",
+  resend: "Renvoyer",
+  resendLabel: "Renvoyer la demande : {item}",
+  remove: "Retirer",
+  removeLabel: "Retirer la demande : {item}",
+  itemLabel: "{productName}, taille {size}, {color}",
+  itemNotice: "{item} : {reason}",
   requestSaved: "Demande enregistrée. Elle partira automatiquement.",
   requestInMemory: "Demande en attente. Gardez l'application ouverte jusqu'à l'envoi.",
   keepAppOpen: "Gardez l'application ouverte",
   sendFailed: "Échec de l'envoi",
+  cancelFailed: "Échec de l'annulation",
+  cancelUnconfirmed: "Annulation non confirmée. Vérifiez la file avec le runner.",
   dismissFailure: "Compris",
   dismissFailureLabel: "Masquer l'échec : {product}, taille {size}, {color}",
   unsentRequests:
-    "Des demandes non envoyées sont conservées sur cet appareil. Elles partiront quand la personne qui les a faites se reconnectera.",
+    "Des demandes non envoyées sont conservées sur cet appareil. La personne qui les a faites les retrouvera en se reconnectant.",
   ticketSent: "Demande {number} envoyée au runner",
+  ticketState: "Demande {number} ({item}) : {status}",
+  unknownStatus: "État inconnu",
   ticketFoundToast: "{number} : article trouvé, il arrive",
   ticketOutToast: "{number} : article introuvable en réserve ({item})",
 
@@ -112,6 +124,8 @@ const fr = {
 
   cancelRequest: "Annuler",
   cancelRequestLabel: "Annuler la demande {number}",
+  cancelQueuedLabel: "Annuler la demande : {item}",
+  queuedCancelled: "Demande annulée : {item}",
   cancelling: "Annulation…",
   ticketCancelled: "Demande {number} annulée",
   cancelConflict: "Le runner a déjà pris ce ticket.",
@@ -326,15 +340,27 @@ const en: Dictionary = {
   sent: "Sent",
   queued: "Saved",
   waitingNetwork: "Waiting for network",
+  waitingServer: "Server unavailable, retrying…",
+  expired: "Expired",
+  resend: "Resend",
+  resendLabel: "Resend request: {item}",
+  remove: "Remove",
+  removeLabel: "Remove request: {item}",
+  itemLabel: "{productName}, size {size}, {color}",
+  itemNotice: "{item}: {reason}",
   requestSaved: "Request saved. It will be sent automatically.",
   requestInMemory: "Request waiting. Keep the app open until it is sent.",
   keepAppOpen: "Keep the app open",
   sendFailed: "Sending failed",
+  cancelFailed: "Cancellation failed",
+  cancelUnconfirmed: "Cancellation not confirmed. Check the queue with the runner.",
   dismissFailure: "Got it",
   dismissFailureLabel: "Dismiss failure: {product}, size {size}, {color}",
   unsentRequests:
-    "Unsent requests are kept on this device. They will be sent when the person who made them signs in again.",
+    "Unsent requests are kept on this device. The person who made them will find them after signing in again.",
   ticketSent: "Request {number} sent to the runner",
+  ticketState: "Request {number} ({item}): {status}",
+  unknownStatus: "Unknown status",
   ticketFoundToast: "{number}: item found, on its way",
   ticketOutToast: "{number}: item not found in the backstore ({item})",
 
@@ -395,6 +421,8 @@ const en: Dictionary = {
 
   cancelRequest: "Cancel",
   cancelRequestLabel: "Cancel request {number}",
+  cancelQueuedLabel: "Cancel request: {item}",
+  queuedCancelled: "Request cancelled: {item}",
   cancelling: "Cancelling…",
   ticketCancelled: "Request {number} cancelled",
   cancelConflict: "The runner already claimed this ticket.",
@@ -600,7 +628,8 @@ const statusLabels: Record<Locale, Record<TicketStatus, string>> = {
 };
 
 export function statusLabel(locale: Locale, status: TicketStatus): string {
-  return statusLabels[locale][status];
+  // Un serveur plus récent peut envoyer un statut que cette version ne connaît pas.
+  return statusLabels[locale][status] ?? translate(locale, "unknownStatus");
 }
 
 const roleLabels: Record<Locale, Record<StaffRole, string>> = {
