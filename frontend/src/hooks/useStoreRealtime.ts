@@ -28,6 +28,8 @@ export interface StoreRealtime {
   syncFailed: boolean;
   /** Nombre de relectures REST auxquelles le serveur a répondu : preuve que le réseau marche. */
   syncCount: number;
+  /** Début (`performance.now()`) de la dernière de ces relectures. */
+  syncedSince: number;
   resync: () => Promise<void>;
   /** Applique une réponse REST sans attendre l'événement WebSocket. */
   applyTicket: (ticket: Ticket) => void;
@@ -54,6 +56,7 @@ export function useStoreRealtime(
   const [syncing, setSyncing] = useState(false);
   const [syncFailed, setSyncFailed] = useState(false);
   const [syncCount, setSyncCount] = useState(0);
+  const [syncedSince, setSyncedSince] = useState(0);
 
   const listeners = useRef(new Set<TicketListener>());
   /** Un statut terminal est définitif : un message tardif ne doit pas rouvrir le ticket. */
@@ -122,6 +125,7 @@ export function useStoreRealtime(
   const resync = useCallback(async () => {
     if (storeId === null || storeId !== currentStoreId.current) return;
     const id = ++syncId.current;
+    const startedAt = performance.now();
     const pending: { tickets: Ticket[]; variants: Variant[] } = { tickets: [], variants: [] };
     journal.current = pending;
     setSyncing(true);
@@ -177,6 +181,7 @@ export function useStoreRealtime(
     );
     if (ticketsResult.status === "fulfilled" || productsResult.status === "fulfilled") {
       setSyncCount((count) => count + 1);
+      setSyncedSince(startedAt);
     }
     setSyncing(false);
     setLoading(false);
@@ -251,6 +256,7 @@ export function useStoreRealtime(
       syncing,
       syncFailed,
       syncCount,
+      syncedSince,
       resync,
       applyTicket,
       applyVariant,
@@ -265,6 +271,7 @@ export function useStoreRealtime(
       syncing,
       syncFailed,
       syncCount,
+      syncedSince,
       resync,
       applyTicket,
       applyVariant,

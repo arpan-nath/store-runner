@@ -378,6 +378,61 @@ describe("retries", () => {
   });
 });
 
+describe("server recovery", () => {
+  /** Trois échecs serveur : en pause, relances automatiques hors de portée du test. */
+  async function renderPaused() {
+    holdBackoff();
+    app.createTicket.mockRejectedValue(app.apiError(503, "INTERNAL_ERROR"));
+    const view = await app.renderFloor();
+    await tap();
+    await screen.findByText(SERVER_DOWN);
+    for (const calls of [2, 3]) {
+      await goOnline();
+      await waitFor(() => expect(app.createTicket).toHaveBeenCalledTimes(calls));
+      await settle();
+    }
+    return view;
+  }
+  const sentKeys = () =>
+    new Set(app.createTicket.mock.calls.map(([body]) => body.clientRequestId));
+
+  it("resends a paused request once a resync succeeds", async () => {
+    const { socket } = await renderPaused();
+    app.createTicket.mockResolvedValue(app.makeTicket());
+    await act(async () => socket.onRejected());
+    expect(await screen.findByText(SENT)).toBeInTheDocument();
+    await settle();
+    expect(app.createTicket).toHaveBeenCalledTimes(4);
+    expect(sentKeys().size).toBe(1);
+  });
+
+  it("does not resend when only half of the resync succeeds", async () => {
+    const { socket } = await renderPaused();
+    app.getProducts.mockRejectedValueOnce(app.offline());
+    await act(async () => socket.onRejected());
+    await settle();
+    expect(app.createTicket).toHaveBeenCalledTimes(3);
+  });
+
+  it("tries once for a reconnection and its resync, even if the server still fails", async () => {
+    const { socket } = await renderPaused();
+    const items = await app.getProducts(1);
+    // La relecture finit après l'échec de la relance.
+    app.getProducts.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return items;
+    });
+    await act(async () => {
+      socket.onStatus("connected");
+      socket.onConnected();
+    });
+    await settle(250);
+    await settle(); // `act` n'applique la fin de la relecture qu'en sortant.
+    expect(app.createTicket).toHaveBeenCalledTimes(4);
+    expect(screen.getByText(SERVER_DOWN)).toBeInTheDocument();
+  });
+});
+
 describe("app reload", () => {
   it("shows the stored request without a catalogue, then resends it", async () => {
     holdBackoff();

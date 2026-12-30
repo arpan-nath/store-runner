@@ -77,11 +77,16 @@ export function useTicketOutbox(
   useEffect(() => {
     if (connection !== "connected") return;
     outbox.current?.trustNetwork();
-    outbox.current?.flush();
+    outbox.current?.recover();
   }, [connection]);
 
   useEffect(() => {
-    if (syncCount > 0 && outbox.current?.trustNetwork()) outbox.current.flush();
+    if (syncCount === 0 || !outbox.current) return;
+    const { syncFailed, syncedSince } = latest.current.realtime;
+    // Une seule des deux lectures suffit à prouver le réseau, pas le retour du serveur.
+    if (outbox.current.trustNetwork()) outbox.current.flush();
+    // `syncedSince` : une reconnexion et sa relecture ne font qu'une relance.
+    else if (!syncFailed) outbox.current.recover(syncedSince);
   }, [syncCount]);
 
   const send = useCallback<Outbox["send"]>(async (request, item) => {

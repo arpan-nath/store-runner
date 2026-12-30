@@ -230,11 +230,11 @@ describe("server failures", () => {
       expect(variants()).toEqual([1, 1]);
       expect(app.card(2)).toMatchObject({ phase: "waiting", reason: "server" });
 
-      await advance(2_000);
+      await advance(1_000);
       expect(variants()).toEqual([1, 1, 1, 2]);
       expect(app.events).toEqual(["sent 2"]);
       expect(app.card(1)).toMatchObject({ phase: "waiting", reason: "server" });
-      expect(probes()).toHaveLength(3); // Un contrôle neuf par échec.
+      expect(probes()).toHaveLength(4); // Un contrôle neuf par échec, et celui de la reprise.
 
       onCreate = accept;
       await advance(4_000);
@@ -251,8 +251,8 @@ describe("server failures", () => {
       await app.send(1);
       void app.send(2);
       await advance(30_000);
-      expect(posts().length).toBeGreaterThan(3);
-      expect(probes()).toHaveLength(posts().length);
+      expect(posts()).toHaveLength(6); // Les contrôles de reprise n'ajoutent aucun essai.
+      expect(probes().length).toBeGreaterThan(posts().length);
       expect(new Set(variants())).toEqual(new Set([1]));
       expect(app.card(1)).toMatchObject({ reason: "network", serverFailures: 0 });
       expect(app.events).toEqual([]);
@@ -339,6 +339,194 @@ describe("server failures", () => {
     expect(posts()).toHaveLength(next);
     await advance(2_000);
     expect(posts()).toHaveLength(next + 1);
+  });
+});
+
+describe("server recovery", () => {
+  const healthy = () => json(200, { status: "UP", timestamp: "t" });
+  const keys = () => new Set(posts().map((x) => x.body.clientRequestId));
+  /** Trois échecs : en pause, puis plus aucun essai avant `retryAt`. */
+  async function paused(answer: () => Answer) {
+    onCreate = answer;
+    const app = await open();
+    await app.send(1);
+    for (const count of [2, 3]) {
+      app.outbox.flush();
+      await until(() => app.card(1)?.serverFailures === count);
+    }
+    await idle();
+    expect(posts()).toHaveLength(3);
+    return app;
+  }
+  /** Temps simulé entre le retour du serveur et la livraison. */
+  async function timeToDeliver(app: { events: string[] }): Promise<number> {
+    const start = Date.now();
+    while (app.events.length === 0 && Date.now() - start < 15_000) await advance(100);
+    return Date.now() - start;
+  }
+
+  it.each([3_000, 8_000, 20_000, 40_000])(
+    "delivers in under 2 s when only the POST was cut, for %i ms",
+    async (hold) => {
+      onHealth = healthy;
+      onCreate = offline;
+      const app = await open();
+      await app.send(1);
+      await advance(hold);
+      expect(app.card(1)?.serverFailures).toBeGreaterThanOrEqual(3);
+      const before = posts().length;
+      await advance(300); // Retour entre deux contrôles.
+      onCreate = accept;
+      expect(await timeToDeliver(app)).toBeLessThan(1_500);
+      expect(posts().length - before).toBeLessThanOrEqual(2);
+      expect(keys().size).toBe(1);
+      expect(tickets.size).toBe(1);
+    },
+  );
+
+  it("delivers a paused request in under 2 s once /health answers again", async () => {
+    const app = await paused(down);
+    await advance(20_000);
+    const before = posts().length;
+    onCreate = accept;
+    onHealth = healthy;
+    expect(await timeToDeliver(app)).toBeLessThan(1_500);
+    expect(posts()).toHaveLength(before + 1);
+    expect(keys().size).toBe(1);
+  });
+
+  it("delivers in under 2 s after a full outage, even if a check hangs", async () => {
+    onCreate = offline;
+    const app = await open();
+    await app.send(1);
+    await advance(30_000);
+    onHealth = () => new Promise(() => undefined);
+    await advance(1_000);
+    onCreate = accept;
+    onHealth = healthy;
+    expect(await timeToDeliver(app)).toBeLessThan(1_500);
+    expect(keys().size).toBe(1);
+  });
+
+  it("does not relaunch on an API error from /health", async () => {
+    const app = await paused(down);
+    onHealth = down;
+    await advance(1_000);
+    expect(probes().length).toBeGreaterThan(0);
+    expect(posts()).toHaveLength(3);
+    expect(app.card(1)?.serverFailures).toBe(3);
+  });
+
+  it("sends once, at once, when several recovery signals arrive together", async () => {
+    const app = await paused(down);
+    onCreate = accept;
+    const now = Date.now();
+    const since = performance.now();
+    app.outbox.recover(since);
+    app.outbox.recover(since);
+    app.outbox.recover();
+    await until(() => app.events.length > 0);
+    await idle();
+    expect(Date.now()).toBe(now);
+    expect(app.events).toEqual(["sent 1"]);
+    expect(posts()).toHaveLength(4);
+    expect(keys().size).toBe(1);
+  });
+
+  it("ignores a signal older than the last attempt", async () => {
+    const app = await paused(down);
+    const since = performance.now();
+    app.outbox.recover();
+    await until(() => app.card(1)?.serverFailures === 4);
+    await idle();
+    app.outbox.recover(since);
+    await idle();
+    expect(posts()).toHaveLength(4);
+  });
+
+  it("ignores a /health answer older than the last attempt", async () => {
+    const app = await paused(down);
+    let answer: (response: Response) => void = () => undefined;
+    onHealth = () => new Promise((resolve) => (answer = resolve));
+    await advance(1_000);
+    app.outbox.flush();
+    await until(() => app.card(1)?.serverFailures === 4);
+    await idle();
+    answer(healthy());
+    await idle();
+    expect(posts()).toHaveLength(4);
+  });
+
+  it("merges signals received during a POST into one retry, never in parallel", async () => {
+    const app = await paused(down);
+    let inFlight = 0;
+    let most = 0;
+    let fail: () => void = () => undefined;
+    onCreate = async (body) => {
+      most = Math.max(most, (inFlight += 1));
+      if (posts().length === 4) await new Promise<void>((resolve) => (fail = resolve));
+      inFlight -= 1;
+      return posts().length === 4 ? down() : accept(body);
+    };
+    app.outbox.flush();
+    await until(() => posts().length === 4);
+    app.outbox.recover();
+    app.outbox.recover();
+    await idle();
+    expect(posts()).toHaveLength(4);
+    fail();
+    await until(() => app.events.length > 0);
+    await idle();
+    expect(posts()).toHaveLength(5);
+    expect(most).toBe(1);
+  });
+
+  it("lets later requests through when a recovered one fails again", async () => {
+    const app = await paused(down);
+    onCreate = (body) => (body.requestedVariantId === 1 ? down() : accept(body));
+    onHealth = healthy;
+    await advance(3_000);
+    expect(app.card(1)?.serverFailures).toBeGreaterThan(3);
+    expect(await app.send(2)).toBe("sent");
+    expect(app.card(1)?.phase).toBe("waiting");
+  });
+
+  it("does not check nor send when nothing is waiting", async () => {
+    onHealth = healthy;
+    const app = await open();
+    await app.send(1);
+    app.outbox.recover();
+    await advance(10_000);
+    expect(posts()).toHaveLength(1);
+    expect(probes()).toEqual([]);
+  });
+
+  it.each([
+    ["the page is hidden", () => void setVisibility("hidden")],
+    ["the outbox stops", (stop: () => void) => stop()],
+    ["the request expires", () => void vi.setSystemTime(START + 31 * MINUTE)],
+  ])("stops checking when %s", async (_case, act) => {
+    const app = await paused(down);
+    await advance(2_000);
+    expect(probes()).toHaveLength(2);
+    act(app.outbox.stop);
+    onHealth = healthy;
+    const before = posts().length;
+    await advance(1_500); // Avant l'essai suivant prévu par le recul (4 s).
+    expect(probes()).toHaveLength(2);
+    expect(posts()).toHaveLength(before);
+  });
+
+  it("stops checking after a 401", async () => {
+    const app = await paused(down);
+    onCreate = () => apiError(401, "UNAUTHORIZED");
+    onHealth = healthy;
+    await advance(1_000);
+    expect(posts()).toHaveLength(4);
+    await advance(20_000);
+    expect(posts()).toHaveLength(4);
+    expect(probes()).toHaveLength(1);
+    expect(app.card(1)).toBeDefined();
   });
 });
 

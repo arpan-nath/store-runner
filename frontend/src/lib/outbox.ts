@@ -29,6 +29,11 @@ export const RETRY_CAP_HIDDEN_MS = 30_000;
 export const MAX_BLOCKING_FAILURES = 3;
 /** Au-delà, l'associé décide : le client est peut-être parti. */
 export const EXPIRY_MS = 30 * 60_000;
+/**
+ * Contrôle de `/health` tant qu'une demande attend, écran visible : le ticket doit arriver au
+ * backstore en moins de 2 s après le retour du serveur, quel que soit le recul atteint.
+ */
+export const RECOVERY_POLL_MS = 1_000;
 const LOCK_WAIT_MS = 15_000;
 /** Contrôle après un échec sans réponse : court, la carte affiche encore « Envoi… ». */
 const CHECK_TIMEOUT_MS = 3_000;
@@ -83,6 +88,12 @@ export interface Outbox {
    * Vrai si l'envoi était retenu.
    */
   trustNetwork: () => boolean;
+  /**
+   * Le serveur répond : relance tout de suite les demandes en attente, y compris en pause, sauf
+   * celles déjà réessayées depuis `since`, début de l'appel réussi (`performance.now()`,
+   * maintenant par défaut). Sans effet si rien n'attend.
+   */
+  recover: (since?: number) => void;
   /** Annule une demande en file. Rend le ticket si elle vient d'être livrée : à annuler. */
   cancel: (id: string) => Promise<Ticket | null>;
   /** Renvoie une demande expirée, à l'identique. */
@@ -122,6 +133,15 @@ async function serverAnswers(timeoutMs?: number): Promise<boolean> {
     return typeof (await getHealth(timeoutMs)).status === "string";
   } catch (error) {
     return error instanceof ApiClientError && error.status > 0 && !error.foreign;
+  }
+}
+
+/** Plus strict que `serverAnswers` : une erreur de l'API ne prouve pas qu'elle est revenue. */
+async function isHealthy(): Promise<boolean> {
+  try {
+    return typeof (await getHealth(CHECK_TIMEOUT_MS)).status === "string";
+  } catch {
+    return false;
   }
 }
 
@@ -174,6 +194,8 @@ const delivered = new Map<string, Ticket>();
 /** Demandes livrées ou masquées : ignorées même si leur suppression a échoué. */
 const closedIds = new Set<string>();
 let lastOrder = 0;
+/** Départ du dernier essai de chaque demande (`performance.now()`). */
+const lastPost = new Map<string, number>();
 
 /* ---------- Un seul envoi à la fois par file ---------- */
 
@@ -231,7 +253,12 @@ export function startOutbox({
   let ignoreOffline = false;
   let probing = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Le serveur répondait à cet instant : les demandes non réessayées depuis peuvent partir. */
+  let recoveredAt = -1;
+  /** Signal de reprise reçu pendant la passe en cours. */
+  let signalled = false;
   let reads = 0;
   let content: OutboxContent = { queued: [], failed: [], complete: true };
   let shown = 0;
@@ -245,6 +272,16 @@ export function startOutbox({
   };
 
   const isHeld = () => navigator.onLine === false && !ignoreOffline;
+
+  const isRecovered = (x: OutboxItem) => (lastPost.get(x.id) ?? 0) <= recoveredAt;
+  const waitingItems = () => content.queued.filter((x) => !closedIds.has(x.id) && !isExpired(x));
+  /** Une tête déjà réessayée depuis le signal retient encore les suivantes. */
+  const needsRecovery = () => {
+    if (isHeld()) return false;
+    const waiting = waitingItems();
+    const head = waiting.find((x) => !isPaused(x));
+    return head ? isRecovered(head) : waiting.some(isRecovered);
+  };
 
   const release = (id: string, outcome: SendOutcome) => {
     waiters.get(id)?.resolve(outcome);
@@ -355,7 +392,8 @@ export function startOutbox({
         const now = Date.now();
         const sendable = queued.filter((x) => !tried.has(x.id) && !isExpired(x));
         const next =
-          sendable.find((x) => !isPaused(x)) ?? sendable.find((x) => retryPaused || isDue(x, now));
+          sendable.find((x) => !isPaused(x)) ??
+          sendable.find((x) => retryPaused || isDue(x, now) || isRecovered(x));
         if (!next) {
           if (!complete) return "retry";
           attempts = 0;
@@ -380,6 +418,7 @@ export function startOutbox({
         // Synchrone avec la lecture du jeton dans `api.ts` : rien ne s'intercale.
         if (!ownsSession(owner)) return halt();
 
+        lastPost.set(id, performance.now());
         let ticket: Ticket | null = null;
         try {
           ticket = ensureTicket(await createTicket(item.body));
@@ -492,7 +531,7 @@ export function startOutbox({
     timer = undefined;
     if (!isHeld()) return flush();
     // File vidée ou expirée entre-temps : le prochain envoi relancera la sonde.
-    if (!content.queued.some((x) => !closedIds.has(x.id) && !isExpired(x))) return;
+    if (waitingItems().length === 0) return;
     probing = true;
     const answered = await serverAnswers();
     probing = false;
@@ -504,27 +543,54 @@ export function startOutbox({
     flushAll();
   };
 
+  /** Le contrôle suivant part sans attendre la réponse : un appel figé ne retarde pas la reprise. */
+  const pollLater = () => {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+    // Masqué, retenu ou vide : le retour à l'écran, la sonde ou un envoi relancera le contrôle.
+    if (stopped || running || isHeld() || document.visibilityState === "hidden") return;
+    if (waitingItems().length === 0) return;
+    pollTimer = setTimeout(() => void poll(), RECOVERY_POLL_MS * (0.8 + Math.random() / 5));
+  };
+
+  const poll = async () => {
+    if (isHeld() || document.visibilityState === "hidden" || waitingItems().length === 0) return;
+    pollLater();
+    const since = performance.now();
+    if (await isHealthy()) recover(since);
+  };
+
   const run = async () => {
     let result: PassResult;
     do {
       again = false;
+      signalled = false;
       result = await exclusive(owner, pass).catch(() => "retry" as const);
-    } while (again && !stopped && result !== "halted");
+    } while ((again || (signalled && needsRecovery())) && !stopped && result !== "halted");
     running = false;
     if (result === "retry") retryLater();
     if (result === "done") retryPausedLater();
     if (result === "held") probeLater();
+    if (result !== "halted") pollLater();
   };
 
   function flush(): void {
     if (stopped) return;
     clearTimeout(timer);
+    clearTimeout(pollTimer);
     timer = undefined;
     // Un déclencheur reçu pendant une passe en relance une autre.
     again = true;
     if (running) return;
     running = true;
     void run();
+  }
+
+  function recover(since = performance.now()): void {
+    if (stopped) return;
+    recoveredAt = Math.max(recoveredAt, since);
+    if (running) signalled = true;
+    else if (needsRecovery()) flush();
   }
 
   const flushAll = () => {
@@ -593,6 +659,7 @@ export function startOutbox({
     },
     flush: flushAll,
     trustNetwork,
+    recover,
     cancel: async (id) => {
       const known = content.queued.find((x) => x.id === id);
       if (!known) return delivered.get(id) ?? null;
@@ -646,6 +713,7 @@ export function startOutbox({
     stop: () => {
       stopped = true;
       clearTimeout(timer);
+      clearTimeout(pollTimer);
       clearTimeout(expiryTimer);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
