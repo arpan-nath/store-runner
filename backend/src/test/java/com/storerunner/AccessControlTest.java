@@ -44,6 +44,8 @@ class AccessControlTest extends IntegrationTest {
         COMPLETE("POST", "/tickets/{f}/complete", "{}", 200, RUNNER),
         RESPOND("POST", "/tickets/{q}/alternative-response", "{\"accepted\":true}", 200, ASSOCIATE),
         CANCEL("POST", "/tickets/{t}/cancel", null, 200, ASSOCIATE),
+        CANCEL_BY_CLIENT_REQUEST("POST", "/tickets/by-client-request/3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318/cancel",
+                null, 200, ASSOCIATE),
         VAPID("GET", "/push/vapid-public-key", null, 200, ASSOCIATE, RUNNER),
         SUBSCRIBE_ASSOCIATE("POST", "/push/subscribe", subscription("ASSOCIATE"), 201, ASSOCIATE),
         SUBSCRIBE_RUNNER("POST", "/push/subscribe", subscription("RUNNER"), 201, RUNNER),
@@ -82,7 +84,8 @@ class AccessControlTest extends IntegrationTest {
 
         /** Endpoints dont la requête désigne un magasin, directement ou par une entité. */
         boolean targetsAStore() {
-            return !EnumSet.of(ME, VAPID, STAFF_LIST, STAFF_CREATE, PRODUCT_CREATE, INVENTORY_IMPORT).contains(this);
+            return !EnumSet.of(ME, CANCEL_BY_CLIENT_REQUEST, VAPID, STAFF_LIST, STAFF_CREATE, PRODUCT_CREATE,
+                    INVENTORY_IMPORT).contains(this);
         }
     }
 

@@ -2,6 +2,8 @@ package com.storerunner.service;
 
 import com.storerunner.auth.AuthenticatedStaff;
 import com.storerunner.auth.StoreAccess;
+import com.storerunner.domain.CancelledClientRequest;
+import com.storerunner.domain.ClientRequestId;
 import com.storerunner.domain.ProductVariant;
 import com.storerunner.domain.Ticket;
 import com.storerunner.domain.TicketAction;
@@ -11,10 +13,12 @@ import com.storerunner.error.ApiException;
 import com.storerunner.error.ErrorCode;
 import com.storerunner.push.PushNotifier;
 import com.storerunner.realtime.StoreEventPublisher;
+import com.storerunner.repository.CancelledClientRequestRepository;
 import com.storerunner.repository.ProductVariantRepository;
 import com.storerunner.repository.StoreRepository;
 import com.storerunner.repository.TicketRepository;
 import com.storerunner.repository.UniqueConstraints;
+import com.storerunner.web.dto.ClientRequestCancellationResponse;
 import com.storerunner.web.dto.CreateTicketRequest;
 import com.storerunner.web.dto.OutOfStockResponse;
 import com.storerunner.web.dto.TicketListResponse;
@@ -54,6 +58,7 @@ public class TicketService {
     private final StoreRepository stores;
     private final ProductVariantRepository variants;
     private final TicketRepository tickets;
+    private final CancelledClientRequestRepository cancelledRequests;
     private final TicketNumberAllocator numbers;
     private final StoreEventPublisher events;
     private final PushNotifier push;
@@ -61,12 +66,14 @@ public class TicketService {
     private final TransactionTemplate transaction;
 
     public TicketService(StoreAccess access, StoreRepository stores, ProductVariantRepository variants,
-            TicketRepository tickets, TicketNumberAllocator numbers, StoreEventPublisher events, PushNotifier push,
-            Clock clock, PlatformTransactionManager transactionManager) {
+            TicketRepository tickets, CancelledClientRequestRepository cancelledRequests,
+            TicketNumberAllocator numbers, StoreEventPublisher events, PushNotifier push, Clock clock,
+            PlatformTransactionManager transactionManager) {
         this.access = access;
         this.stores = stores;
         this.variants = variants;
         this.tickets = tickets;
+        this.cancelledRequests = cancelledRequests;
         this.numbers = numbers;
         this.events = events;
         this.push = push;
@@ -119,7 +126,8 @@ public class TicketService {
 
     /**
      * La recherche du rejeu vient après le verrou du magasin, pour voir le commit d'un envoi simultané, et
-     * avant la variante : une demande déjà acceptée ne repasse pas le garde-fou stock.
+     * avant la variante : une demande déjà acceptée ne repasse pas le garde-fou stock. Même verrou que
+     * {@link #cancelByClientRequestId} : une demande annulée avant son arrivée ne devient jamais un ticket.
      */
     private Creation createOnce(AuthenticatedStaff staff, CreateTicketRequest request) {
         long storeId = request.storeId();
@@ -130,6 +138,9 @@ public class TicketService {
             Optional<Ticket> existing = tickets.findByStoreIdAndClientRequestId(storeId, clientRequestId);
             if (existing.isPresent()) {
                 return replayedCreation(existing.get(), request, associateName);
+            }
+            if (cancelledRequests.existsByStoreIdAndClientRequestId(storeId, clientRequestId)) {
+                throw new ApiException(ErrorCode.REQUEST_CANCELLED, "Cette demande a été annulée avant son arrivée.");
             }
         }
         ProductVariant variant = lockVariantOfStore(request.requestedVariantId(), storeId);
@@ -170,6 +181,49 @@ public class TicketService {
     @Transactional
     public TicketResponse cancel(AuthenticatedStaff staff, long ticketId) {
         return simpleTransition(staff, ticketId, TicketAction.CANCEL, null);
+    }
+
+    /**
+     * Annulation d'une demande peut-être encore en file sur le téléphone (§4.22). Le verrou du magasin la
+     * sérialise avec {@link #createOnce} : soit elle trouve le ticket, soit la création trouvera la pierre
+     * tombale.
+     */
+    @Transactional
+    public ClientRequestCancellationResponse cancelByClientRequestId(AuthenticatedStaff staff, String rawKey) {
+        if (!ClientRequestId.isValid(rawKey)) {
+            throw ApiException.validation("clientRequestId : " + ClientRequestId.INVALID_MESSAGE);
+        }
+        long storeId = staff.storeId();
+        String clientRequestId = ClientRequestId.normalize(rawKey);
+        stores.findByIdForUpdate(storeId).orElseThrow(() -> ApiException.storeNotFound(storeId));
+
+        Optional<Ticket> existing = tickets.findByStoreIdAndClientRequestId(storeId, clientRequestId);
+        if (existing.isPresent()) {
+            return ClientRequestCancellationResponse.cancelled(clientRequestId, cancelUnlessClaimed(existing.get()));
+        }
+        if (!cancelledRequests.existsByStoreIdAndClientRequestId(storeId, clientRequestId)) {
+            cancelledRequests.save(new CancelledClientRequest(storeId, clientRequestId, clock.instant()));
+        }
+        return ClientRequestCancellationResponse.beforeCreation(clientRequestId);
+    }
+
+    private TicketResponse cancelUnlessClaimed(Ticket ticket) {
+        Ticket current = ticket;
+        if (current.getStatus() == TicketStatus.PENDING) {
+            Instant now = clock.instant();
+            if (tickets.transition(
+                    ticket.getId(), TicketStatus.PENDING, TicketStatus.CANCELLED, null, now, now) == 1) {
+                return publishUpdated(ticket.getId());
+            }
+            // Course perdue contre un runner ou /cancel : aucun statut ne ramène à PENDING, une relecture suffit.
+            current = tickets.findByIdForUpdate(ticket.getId())
+                    .orElseThrow(() -> ApiException.ticketNotFound(ticket.getId()));
+        }
+        if (current.getStatus() != TicketStatus.CANCELLED) {
+            throw new ApiException(ErrorCode.TICKET_ALREADY_CLAIMED,
+                    "Le ticket est déjà pris en charge par un runner (statut " + current.getStatus() + ").");
+        }
+        return toResponse(current);
     }
 
     @Transactional

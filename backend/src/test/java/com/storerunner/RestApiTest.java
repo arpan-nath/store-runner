@@ -224,7 +224,7 @@ class RestApiTest extends IntegrationTest {
         JsonNode ticket = reply.body();
         assertThat(fields(ticket)).containsExactly("id", "storeId", "ticketNumber", "requestedVariantId",
                 "alternativeVariantId", "associateName", "zoneLabel", "status", "runnerName", "createdAt",
-                "updatedAt", "resolvedAt", "requestedVariant", "alternativeVariant");
+                "updatedAt", "resolvedAt", "clientRequestId", "requestedVariant", "alternativeVariant");
         assertThat(ticket.get("status").asText()).isEqualTo("PENDING");
         assertThat(ticket.get("ticketNumber").asInt()).isEqualTo(1);
         assertThat(ticket.get("alternativeVariantId").isNull()).isTrue();
@@ -248,7 +248,7 @@ class RestApiTest extends IntegrationTest {
         assertThat(fields(reply.body())).containsExactly("ticket", "variant");
         assertThat(fields(reply.body().get("ticket"))).containsExactly("id", "storeId", "ticketNumber",
                 "requestedVariantId", "alternativeVariantId", "associateName", "zoneLabel", "status", "runnerName",
-                "createdAt", "updatedAt", "resolvedAt");
+                "createdAt", "updatedAt", "resolvedAt", "clientRequestId");
         assertThat(fields(reply.body().get("variant"))).hasSize(9);
     }
 
