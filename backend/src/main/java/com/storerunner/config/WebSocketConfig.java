@@ -8,13 +8,11 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.messaging.simp.config.ChannelRegistration;
 import org.springframework.messaging.simp.config.MessageBrokerRegistry;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
-import org.springframework.web.socket.config.annotation.EnableWebSocketMessageBroker;
 import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
-/** STOMP sur /ws, poussée serveur uniquement (§5). */
+/** STOMP sur /ws, poussée serveur uniquement (§5). Activé par {@link WebSocketBrokerConfig}. */
 @Configuration(proxyBeanMethods = false)
-@EnableWebSocketMessageBroker
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     private static final long[] HEARTBEAT = {10000, 10000};

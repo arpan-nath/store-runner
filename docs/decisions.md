@@ -51,3 +51,12 @@ Une entrée par choix tranché par la recherche empirique. Garder le texte court
   - Les pierres tombales ne sont pas purgées : une ligne par demande annulée avant son arrivée.
 - Option non implémentée pour fermer ce cas : un court délai de grâce (par exemple 300 à 500 ms) avant l'envoi du `TICKET_CREATED` et du push « Nouveau ticket », avec relecture du statut à la fin du délai ; si le ticket est alors `CANCELLED`, rien n'est envoyé. Côté runner, le carillon pourrait aussi n'être joué qu'après ce délai si le ticket est toujours actif. Coût : chaque nouveau ticket serait visible et notifié plus tard, du même délai, ce qui réduit la marge sur l'objectif « visible au backstore en moins de 2 s ». Aucun délai n'a été mesuré, ni la fréquence réelle des annulations pendant ce délai. À trancher par Arpan.
 - Preuve : `cd backend && ./mvnw -B test` (`CancelByClientRequestIdTest`).
+
+## 2026-12-30 — Envoi de la trame ERROR STOMP avant fermeture
+
+- Question : pourquoi `StompAuthTest` échoue-t-il par intermittence en attendant une trame ERROR, et comment rendre le refus fiable ?
+- Options : A / attendre seulement dans le test que l'envoi de `CONNECTED` soit terminé. B / différer la fermeture serveur `PROTOCOL_ERROR` jusqu'à ce que les envois de la session aient vidé leur tampon.
+- Mesure : avant correction, sous 16 processus CPU sur 8 CPU, 3 exécutions de `StompAuthTest` sur 10 échouent. Test instrumenté : 4 connexions sur 300 perdent la trame ERROR, et 3/3 quand `SUBSCRIBE` arrive pendant l'envoi de `CONNECTED`. Après correction, les 24 tests de `StompAuthTest`, dont le test de cet ordre forcé en WebSocket natif et SockJS, passent.
+- Choix : B.
+- Pourquoi : Spring met `ERROR` dans le tampon de `ConcurrentWebSocketSessionDecorator` si un autre envoi est en cours, puis ferme immédiatement la session et perd cette trame. La fermeture différée est faite par le dernier envoi terminé, sans sleep et sans bloquer de thread. Les limites d'envoi et l'ordre des publications sont conservés. Dans les tests, l'abonnement accepté attend l'enregistrement effectif par le broker, et une fermeture sans erreur fait échouer le test immédiatement.
+- Preuve : `cd backend && ./mvnw -B test -Dtest=StompAuthTest,FlushBeforeCloseSessionTest,StompEventsTest`.

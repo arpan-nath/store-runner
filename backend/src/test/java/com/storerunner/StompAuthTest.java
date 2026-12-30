@@ -4,10 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.storerunner.domain.StaffRole;
 import com.storerunner.support.IntegrationTest;
+import com.storerunner.support.StompProbe;
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -21,34 +22,51 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketHttpHeaders;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.client.WebSocketClient;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.web.socket.sockjs.client.SockJsClient;
+import org.springframework.web.socket.sockjs.client.WebSocketTransport;
 
 /** Authentification STOMP au CONNECT et cloisonnement des SUBSCRIBE, sur des trames brutes. */
 class StompAuthTest extends IntegrationTest {
 
     @LocalServerPort private int port;
     @Autowired private SimpMessagingTemplate messaging;
+    @Autowired private StompProbe probe;
 
-    private final BlockingQueue<String> frames = new LinkedBlockingQueue<>();
-    private final CountDownLatch closed = new CountDownLatch(1);
+    /** Trames, erreurs de transport et fermeture dans l'ordre d'arrivée : une fermeture inattendue échoue aussitôt. */
+    private final BlockingQueue<String> received = new LinkedBlockingQueue<>();
     private WebSocketSession session;
 
-    /** Le handshake HTTP reste public : seule la trame CONNECT porte le jeton. */
     private void open() throws Exception {
-        session = new StandardWebSocketClient().execute(new TextWebSocketHandler() {
+        open(false, new WebSocketHttpHeaders());
+    }
+
+    /** Le handshake HTTP reste public : seule la trame CONNECT porte le jeton. */
+    private void open(boolean sockJs, WebSocketHttpHeaders handshake) throws Exception {
+        WebSocketClient client = new StandardWebSocketClient();
+        if (sockJs) {
+            client = new SockJsClient(List.of(new WebSocketTransport(client)));
+        }
+        session = client.execute(new TextWebSocketHandler() {
             @Override
             protected void handleTextMessage(WebSocketSession source, TextMessage message) {
                 if (!message.getPayload().isBlank()) {
-                    frames.add(message.getPayload());
+                    received.add(message.getPayload());
                 }
             }
 
             @Override
-            public void afterConnectionClosed(WebSocketSession source, CloseStatus status) {
-                closed.countDown();
+            public void handleTransportError(WebSocketSession source, Throwable error) {
+                received.add("(erreur de transport) " + error);
             }
-        }, new WebSocketHttpHeaders(), URI.create("ws://localhost:" + port + "/ws")).get(10, TimeUnit.SECONDS);
+
+            @Override
+            public void afterConnectionClosed(WebSocketSession source, CloseStatus status) {
+                received.add("(fermeture) " + status.getCode());
+            }
+        }, handshake, URI.create((sockJs ? "http" : "ws") + "://localhost:" + port + "/ws")).get(10, TimeUnit.SECONDS);
     }
 
     @AfterEach
@@ -64,6 +82,10 @@ class StompAuthTest extends IntegrationTest {
 
     private void connect(String command, String authorization) throws Exception {
         open();
+        sendConnect(command, authorization);
+    }
+
+    private void sendConnect(String command, String authorization) throws Exception {
         send(command + "\naccept-version:1.2\nheart-beat:0,0\n"
                 + (authorization == null ? "" : "Authorization:" + authorization + "\n") + "\n");
     }
@@ -78,9 +100,9 @@ class StompAuthTest extends IntegrationTest {
     }
 
     private String next() throws Exception {
-        String frame = frames.poll(5, TimeUnit.SECONDS);
-        assertThat(frame).as("trame STOMP attendue").isNotNull();
-        return frame;
+        String event = received.poll(5, TimeUnit.SECONDS);
+        assertThat(event).as("trame STOMP ou fermeture attendue").isNotNull();
+        return event;
     }
 
     private void assertRejected(String code) throws Exception {
@@ -89,7 +111,7 @@ class StompAuthTest extends IntegrationTest {
         var body = mapper.readTree(error.substring(error.indexOf("\n\n") + 2, error.indexOf('\0')));
         assertThat(body).hasSize(3);
         assertThat(body.get("code").asText()).isEqualTo(code);
-        assertThat(closed.await(5, TimeUnit.SECONDS)).as("connexion fermée").isTrue();
+        assertThat(next()).isEqualTo("(fermeture) 1002");
     }
 
     @ParameterizedTest
@@ -119,15 +141,12 @@ class StompAuthTest extends IntegrationTest {
     void subscribingToOnesOwnStoreIsAccepted(String topic) throws Exception {
         connectAs(StaffRole.ASSOCIATE);
         String destination = "/topic/stores/" + storeId + "/" + topic;
+        var registered = probe.subscriptionTo(destination);
         subscribe(destination);
+        registered.get(5, TimeUnit.SECONDS);
 
-        // Le simple broker n'accuse pas réception : on sonde jusqu'à recevoir.
-        String received = null;
-        for (int i = 0; i < 50 && received == null; i++) {
-            messaging.convertAndSend(destination, Map.of("type", "SONDE"));
-            received = frames.poll(100, TimeUnit.MILLISECONDS);
-        }
-        assertThat(received).startsWith("MESSAGE").contains("SONDE");
+        messaging.convertAndSend(destination, Map.of("type", "SONDE"));
+        assertThat(next()).startsWith("MESSAGE").contains("SONDE");
     }
 
     @ParameterizedTest
@@ -146,6 +165,19 @@ class StompAuthTest extends IntegrationTest {
     void anyOtherDestinationIsForbidden(String destination) throws Exception {
         connectAs(StaffRole.MANAGER);
         subscribe(destination.replace("{s}", "" + storeId));
+        assertRejected("FORBIDDEN");
+    }
+
+    /** Le refus arrive pendant que le serveur termine l'envoi de CONNECTED : ERROR ne doit pas être perdue. */
+    @ParameterizedTest(name = "sockJs={0}")
+    @ValueSource(booleans = {false, true})
+    void forbiddenSubscribeDuringTheConnectedSendStillGetsItsError(boolean sockJs) throws Exception {
+        WebSocketHttpHeaders handshake = new WebSocketHttpHeaders();
+        handshake.set(StompProbe.HOLD_CONNECTED, "true");
+        open(sockJs, handshake);
+        sendConnect("CONNECT", "Bearer " + token(storeId, StaffRole.MANAGER));
+        assertThat(next()).startsWith("CONNECTED");
+        subscribe("/topic/autre");
         assertRejected("FORBIDDEN");
     }
 

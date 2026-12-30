@@ -44,7 +44,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
-@Import(EventRecorder.class)
+@Import({EventRecorder.class, StompProbe.class})
 public abstract class IntegrationTest {
 
     /** Nom porté par le jeton par défaut : distinct des noms envoyés dans les corps de requête. */
