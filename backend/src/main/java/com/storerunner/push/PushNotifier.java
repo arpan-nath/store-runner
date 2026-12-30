@@ -1,12 +1,15 @@
 package com.storerunner.push;
 
 import com.storerunner.domain.PushRole;
+import com.storerunner.domain.TicketStatus;
+import com.storerunner.repository.TicketRepository;
 import com.storerunner.domain.PushSubscription;
 import com.storerunner.repository.PushSubscriptionRepository;
 import com.storerunner.web.dto.TicketResponse;
 import com.storerunner.web.dto.TicketSummary;
 import com.storerunner.web.dto.TicketVariantResponse;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,21 +32,37 @@ public class PushNotifier {
     private final PushSubscriptionRepository subscriptions;
     private final PushSender sender;
     private final TaskExecutor executor;
+    private final TicketRepository tickets;
 
     public PushNotifier(PushSubscriptionRepository subscriptions, PushSender sender,
-            @Qualifier("pushExecutor") TaskExecutor executor) {
+            @Qualifier("pushExecutor") TaskExecutor executor, TicketRepository tickets) {
         this.subscriptions = subscriptions;
         this.sender = sender;
         this.executor = executor;
+        this.tickets = tickets;
     }
 
+    /**
+     * L'envoi est asynchrone : si la demande a été annulée entre le commit et l'envoi, le ticket est déjà
+     * {@code CANCELLED} et la notification « Nouveau ticket » est omise (§4.22).
+     */
     public void ticketCreated(TicketResponse response) {
         TicketSummary ticket = response.ticket();
         String location = response.requestedVariant().variant().locationCode();
         String suffix = location == null || location.isBlank() ? "" : " (" + location + ")";
         PushNotificationPayload payload = payload(ticket, "Nouveau ticket #" + ticket.ticketNumber(),
                 describe(response.requestedVariant()) + suffix, "/runner");
-        afterCommit(payload, () -> subscriptions.findByStoreIdAndRole(ticket.storeId(), PushRole.RUNNER));
+        afterCommit(payload, () -> subscriptions.findByStoreIdAndRole(ticket.storeId(), PushRole.RUNNER),
+                () -> !cancelled(ticket.id()));
+    }
+
+    private boolean cancelled(long ticketId) {
+        try {
+            return tickets.findById(ticketId).map(t -> t.getStatus() == TicketStatus.CANCELLED).orElse(false);
+        } catch (RuntimeException e) {
+            log.error("Lecture du statut du ticket {} impossible avant notification", ticketId, e);
+            return false;
+        }
     }
 
     public void ticketFound(TicketResponse response, boolean onAlternative) {
@@ -64,7 +83,7 @@ public class PushNotifier {
     private void notifyAssociate(TicketResponse response, String title, String body) {
         TicketSummary ticket = response.ticket();
         afterCommit(payload(ticket, title, body, "/floor"),
-                () -> subscriptions.findForAssociate(ticket.storeId(), ticket.associateName().strip()));
+                () -> subscriptions.findForAssociate(ticket.storeId(), ticket.associateName().strip()), () -> true);
     }
 
     private static TicketVariantResponse handled(TicketResponse response, boolean onAlternative) {
@@ -79,11 +98,17 @@ public class PushNotifier {
         return new PushNotificationPayload(title, body, url, ticket.id(), "ticket-" + ticket.ticketNumber());
     }
 
-    private void afterCommit(PushNotificationPayload payload, Supplier<List<PushSubscription>> recipients) {
+    private void afterCommit(PushNotificationPayload payload, Supplier<List<PushSubscription>> recipients,
+            BooleanSupplier stillWanted) {
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
-                submit(payload, () -> recipients.get().forEach(to -> submit(payload, () -> deliver(to, payload))));
+                submit(payload, () -> recipients.get().forEach(
+                        to -> submit(payload, () -> {
+                            if (stillWanted.getAsBoolean()) {
+                                deliver(to, payload);
+                            }
+                        })));
             }
         });
     }

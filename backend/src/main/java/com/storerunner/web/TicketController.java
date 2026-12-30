@@ -6,6 +6,7 @@ import com.storerunner.domain.StaffRole;
 import com.storerunner.service.TicketService;
 import com.storerunner.web.dto.AlternativeDecisionRequest;
 import com.storerunner.web.dto.CancelTicketRequest;
+import com.storerunner.web.dto.ClientRequestCancellationResponse;
 import com.storerunner.web.dto.CreateTicketRequest;
 import com.storerunner.web.dto.OutOfStockResponse;
 import com.storerunner.web.dto.ProposeAlternativeRequest;
@@ -83,6 +84,14 @@ public class TicketController {
     TicketResponse cancel(AuthenticatedStaff staff, @PathVariable long ticketId,
             @Valid @RequestBody(required = false) CancelTicketRequest request) {
         return tickets.cancel(staff, ticketId);
+    }
+
+    /** Annule une demande que le téléphone ne connaît que par sa clé, même si elle n'est pas encore arrivée. */
+    @PostMapping("/by-client-request/{clientRequestId}/cancel")
+    @AllowedRoles(StaffRole.ASSOCIATE)
+    ClientRequestCancellationResponse cancelByClientRequestId(
+            AuthenticatedStaff staff, @PathVariable String clientRequestId) {
+        return tickets.cancelByClientRequestId(staff, clientRequestId);
     }
 
     @PostMapping("/{ticketId}/complete")

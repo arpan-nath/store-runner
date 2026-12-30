@@ -17,11 +17,12 @@ public record TicketSummary(
         String runnerName,
         Instant createdAt,
         Instant updatedAt,
-        Instant resolvedAt) {
+        Instant resolvedAt,
+        String clientRequestId) {
 
     public static TicketSummary from(Ticket t) {
         return new TicketSummary(t.getId(), t.getStoreId(), t.getTicketNumber(), t.getRequestedVariantId(),
                 t.getAlternativeVariantId(), t.getAssociateName(), t.getZoneLabel(), t.getStatus(), t.getRunnerName(),
-                t.getCreatedAt(), t.getUpdatedAt(), t.getResolvedAt());
+                t.getCreatedAt(), t.getUpdatedAt(), t.getResolvedAt(), t.getClientRequestId());
     }
 }
