@@ -574,12 +574,12 @@ describe("cancel and expiry on the floor", () => {
   it("cancels on the server a request tapped while its send is in flight", async () => {
     const ticket = app.makeTicket();
     let answer: (ticket: Ticket) => void = () => undefined;
+    let confirm: () => void = () => undefined;
     app.createTicket.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    app.cancelByKey.mockImplementation(async (clientRequestId) => ({
-      clientRequestId,
-      outcome: "CANCELLED",
-      ticket: { ...ticket, status: "CANCELLED" },
-    }));
+    app.cancelByKey.mockImplementation(async (clientRequestId) => {
+      await new Promise<void>((resolve) => (confirm = resolve));
+      return { clientRequestId, outcome: "CANCELLED", ticket: { ...ticket, status: "CANCELLED" } };
+    });
     await app.renderFloor();
     await tap();
     await waitFor(() => expect(app.createTicket).toHaveBeenCalled());
@@ -588,9 +588,18 @@ describe("cancel and expiry on the floor", () => {
     expect(await requests().findByText("Annulation…")).toBeInTheDocument();
     expect(requests().queryByRole("button", CANCEL)).not.toBeInTheDocument();
 
-    await act(async () => answer({ ...ticket, clientRequestId: key ?? null }));
+    // Le POST n'a toujours pas répondu : l'annulation est déjà partie.
+    await waitFor(() => expect(app.cancelByKey).toHaveBeenCalledExactlyOnceWith(key));
+    await act(async () => confirm());
     expect(await screen.findByText("Demande #017 annulée")).toBeInTheDocument();
-    expect(app.cancelByKey).toHaveBeenCalledExactlyOnceWith(key);
+    expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+
+    // Sa réponse tardive ne fait rien réapparaître.
+    await act(async () => answer({ ...ticket, clientRequestId: key ?? null }));
+    await settle();
+    expect(requests().queryByText("Air Max 90")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Demande #017 annulée")).toHaveLength(1);
+    expect(app.cancelByKey).toHaveBeenCalledTimes(1);
     expect(app.cancelTicket).not.toHaveBeenCalled();
     expect(app.createTicket).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(SENT)).not.toBeInTheDocument();
@@ -741,6 +750,37 @@ describe("cancel and expiry on the floor", () => {
       expect(app.createTicket).not.toHaveBeenCalled();
     },
   );
+
+  describe.each([
+    ["fr", "Le ticket peut rester actif chez le runner", /^Retirer l'annulation/],
+    ["en", "The ticket may still be active for the runner", /^Remove cancellation/],
+  ] as const)("warns next to Remove that the ticket may stay active (%s)", (locale, text, remove) => {
+    it.each([
+      ["refused", "its own card"],
+      ["refused", "the ticket card"],
+      ["expired", "its own card"],
+      ["expired", "the ticket card"],
+    ])("%s, on %s", async (end, where) => {
+      const { ticket, socket } = await renderLost();
+      app.cancelByKey.mockRejectedValue(
+        end === "refused" ? app.apiError(403, "FORBIDDEN") : app.apiError(503, "INTERNAL_ERROR"),
+      );
+      await tapCancel();
+      await waitFor(() => expect(app.cancelByKey).toHaveBeenCalledTimes(1));
+      act(() => app.saveProfile({ locale }));
+      if (where === "the ticket card") act(() => socket.onTicket("TICKET_CREATED", ticket));
+      await settle();
+      if (end === "expired") {
+        expect(screen.queryByText(text)).not.toBeInTheDocument(); // Encore en cours.
+        const now = Date.now();
+        vi.spyOn(Date, "now").mockReturnValue(now + 31 * 60_000);
+        await goOnline();
+      }
+      expect(await requests().findByText(text)).toBeVisible();
+      expect(within(card()).queryAllByText("#001")).toHaveLength(where === "the ticket card" ? 1 : 0);
+      expect(within(card()).getByRole("button", { name: remove })).toHaveAccessibleDescription(text);
+    });
+  });
 
   it("removes an unconfirmed cancellation, labelled in English", async () => {
     await renderLost();

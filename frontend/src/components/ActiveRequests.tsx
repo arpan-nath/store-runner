@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useApp, useRealtime } from "@/components/AppProviders";
 import { Elapsed, StatusBadge } from "@/components/ui";
 import {
@@ -37,10 +37,14 @@ const CANCEL_BUTTON =
 function Decision({
   retry,
   remove,
+  warning,
 }: {
   retry: { text: string; label: string; onClick: () => void };
   remove: { text: string; label: string; onClick: () => void };
+  /** Conséquence de `remove`, lue avec le bouton. */
+  warning?: string;
 }) {
+  const warningId = useId();
   return (
     <div className="mt-2 grid grid-cols-2 gap-2">
       <button
@@ -55,10 +59,16 @@ function Decision({
         type="button"
         onClick={remove.onClick}
         aria-label={remove.label}
+        aria-describedby={warning ? warningId : undefined}
         className={CANCEL_BUTTON}
       >
         {remove.text}
       </button>
+      {warning && (
+        <p id={warningId} className="col-span-2 text-sm font-semibold text-red-800">
+          {warning}
+        </p>
+      )}
     </div>
   );
 }
@@ -114,6 +124,7 @@ export function ActiveRequests({
             label: t("removeCancelLabel", { item: label }),
             onClick: () => onDismiss(id),
           }}
+          warning={t("mayStayActive")}
         />
       </>
     );
@@ -162,6 +173,9 @@ export function ActiveRequests({
               <p className="mt-1 font-medium text-red-800">
                 {cancelling ? t("cancelUnconfirmed") : errorLabel(locale, code)}
               </p>
+              {cancelling && (
+                <p className="mt-1 text-sm font-semibold text-red-800">{t("mayStayActive")}</p>
+              )}
               <button
                 type="button"
                 onClick={() => onDismiss(id)}

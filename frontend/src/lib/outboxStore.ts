@@ -331,22 +331,24 @@ export async function readOutbox(owner: string): Promise<OutboxContent> {
 
 /**
  * Passe une demande de la file aux échecs, en une seule transaction si possible. Faux, sans
- * rien changer, si elle a été annulée entre-temps, même depuis un autre onglet.
+ * rien changer, si elle a été annulée ou retirée entre-temps, même depuis un autre onglet.
  */
 export async function moveToFailed(item: OutboxItem, code: ClientErrorCode): Promise<boolean> {
   const failure: OutboxFailure = { ...item, code };
-  if (readFallback("queue").findLast((x) => x.id === item.id)?.cancelling) return false;
+  const copy = readFallback("queue").findLast((x) => x.id === item.id);
+  if (copy?.cancelling) return false;
   let moved = true;
   try {
     moved = await transact("readwrite", (tx) => {
       const queue = tx.objectStore("queue");
       const row = queue.get(item.id) as IDBRequest<OutboxItem | undefined>;
+      const canMove = () => (row.result ?? copy) !== undefined && !row.result?.cancelling;
       row.onsuccess = () => {
-        if (row.result?.cancelling) return;
+        if (!canMove()) return;
         tx.objectStore("failed").put(failure);
         queue.delete(item.id);
       };
-      return () => !row.result?.cancelling;
+      return canMove;
     });
   } catch {
     writeFallback("failed", failure);

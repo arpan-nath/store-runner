@@ -236,6 +236,8 @@ const cancelRequested = new Set<string>();
 const delivered = new Map<string, OutboxItem>();
 /** Annulations confirmées : définitif, rien ne peut plus partir avec cette clé. */
 const cancelledIds = new Set<string>();
+/** Annulations lues sur l'appareil ou signalées par un autre onglet : un POST tardif reste muet. */
+const cancelSeen = new Set<string>();
 /** Lignes closes ou masquées (`closedKey`) : ignorées même si leur suppression a échoué. */
 const closedKeys = new Set<string>();
 const isClosed = (x: OutboxItem) => cancelledIds.has(x.id) || closedKeys.has(closedKey(x));
@@ -244,6 +246,14 @@ const warned = new Set<string>();
 let lastOrder = 0;
 /** Départ du dernier essai, demande ou annulation, (`performance.now()`). */
 const lastPost = new Map<string, number>();
+
+/**
+ * Fin d'un envoi d'annulation. `retry` : reste en file et retient les suivantes. `paused` : reste
+ * en file, sans les retenir. `halted` : session fermée.
+ */
+type CancelResult = "confirmed" | "refused" | "retry" | "paused" | "halted";
+/** Annulations en vol, par clé : l'envoi direct et la passe ne se doublent pas. */
+const cancelFlights = new Map<string, Promise<CancelResult>>();
 
 /* ---------- Un seul envoi à la fois par file ---------- */
 
@@ -269,7 +279,10 @@ async function withTabLock<T>(owner: string, task: () => Promise<T>): Promise<T>
   return started[0] ?? task();
 }
 
-/** Verrou du module : couvre aussi l'instance précédente (StrictMode, changement de jeton). */
+/**
+ * Ordonne les créations ; une annulation part sans l'attendre (`cancelNow`).
+ * Verrou du module : couvre aussi l'instance précédente (StrictMode, changement de jeton).
+ */
 function exclusive<T>(owner: string, task: () => Promise<T>): Promise<T> {
   const run = (tails.get(owner) ?? Promise.resolve()).then(() => withTabLock(owner, task));
   tails.set(
@@ -317,11 +330,20 @@ export function startOutbox({
   /** Tickets vus par REST ou WebSocket, par clé de demande. */
   const arrived = new Map<string, Ticket>();
   const settling = new Set<string>();
+  /** Annulations en vol dont cette instance attend la fin. */
+  const followed = new Set<string>();
   const waiters = new Map<string, { stored: boolean; resolve: (o: SendOutcome) => void }>();
 
   const channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHANNEL);
   const notifyTabs = () => {
     if (!stopped) channel?.postMessage(owner);
+  };
+  /**
+   * Donne la clé aux autres onglets : la ligne peut être effacée avant qu'ils l'aient relue, et
+   * leur POST en vol annoncerait un envoi.
+   */
+  const announceCancellation = (id: string) => {
+    if (!stopped) channel?.postMessage({ owner, cancelling: id });
   };
 
   const isHeld = () => navigator.onLine === false && !ignoreOffline;
@@ -413,7 +435,11 @@ export function startOutbox({
       complete: stored.complete,
     };
     for (const { order } of next.queued) lastOrder = Math.max(lastOrder, order);
-    for (const x of stored.queued) if (isClosed(x)) void removeFromOutbox(x.id);
+    for (const x of stored.queued) {
+      if (x.cancelling) cancelSeen.add(x.id);
+      if (isClosed(x)) void removeFromOutbox(x.id);
+      else followCancellation(x.id);
+    }
     // Une lecture plus récente a pu finir avant celle-ci.
     if (version === reads) {
       content = next;
@@ -485,6 +511,103 @@ export function startOutbox({
     }
   }
 
+  /** Échec passager, compté ou non selon que l'API est joignable. */
+  const recordFailure = async (item: OutboxItem, error: unknown) => {
+    // Un 503 sans en-têtes CORS ou un délai dépassé ressemble à une coupure : seul un
+    // contrôle fait maintenant dit si l'API est joignable.
+    const isNetwork =
+      isNetworkError(error) && (isHeld() || !(await serverAnswers(CHECK_TIMEOUT_MS)));
+    const { after } = await updateQueued(item, (x) => {
+      // Annulée pendant le POST : cet échec n'est pas celui de l'annulation.
+      if (!item.cancelling && isCancelling(x)) return toCancellation(x);
+      const serverFailures = failuresOf(x) + (isNetwork ? 0 : 1);
+      const failure: OutboxItem = {
+        ...x,
+        serverFailures,
+        reason: isNetwork ? "network" : "server",
+      };
+      return isPaused(failure)
+        ? { ...failure, retryAt: Date.now() + backoff(serverFailures - 1) }
+        : failure;
+    });
+    return { isNetwork, after };
+  };
+
+  const attemptCancellation = async (item: OutboxItem): Promise<CancelResult> => {
+    const { id } = item;
+    lastPost.set(id, performance.now());
+    let ticket: Ticket | null;
+    try {
+      ticket = ensureCancelled(await cancelByClientRequest(id));
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 401) return "halted";
+      // Confirmée entre-temps par le ticket, ou par le 409 de la création.
+      if (cancelledIds.has(id)) return "confirmed";
+      if (!isDefinitive(error)) {
+        const { isNetwork, after } = await recordFailure(item, error);
+        return isNetwork || (after && !isPaused(after)) ? "retry" : "paused";
+      }
+      if (error.code === "TICKET_ALREADY_CLAIMED") {
+        if (ownsSession(owner)) onTaken(item, claimedStatusIn(error.message));
+        await close(item);
+      } else {
+        await updateQueued(item, (x) => ({ ...x, refusal: error.code }));
+        notifyTabs();
+      }
+      return "refused";
+    }
+    await confirmCancelled(item, ticket);
+    return "confirmed";
+  };
+
+  /**
+   * L'appel part avant tout `await` : l'appelant vérifie la session et `cancelFlights` juste
+   * avant, sans que rien ne s'intercale.
+   */
+  const sendCancellation = (item: OutboxItem): Promise<CancelResult> => {
+    const flight = attemptCancellation(item)
+      .catch((): CancelResult => "retry")
+      .finally(() => cancelFlights.delete(item.id));
+    cancelFlights.set(item.id, flight);
+    return flight;
+  };
+
+  /**
+   * La passe saute une annulation en vol. À la fin de l'envoi, celle qui reste en file retrouve
+   * un essai prévu, même si l'instance qui l'a envoyée s'est arrêtée.
+   */
+  function followCancellation(id: string): void {
+    const flight = cancelFlights.get(id);
+    if (!flight || stopped || followed.has(id)) return;
+    followed.add(id);
+    const since = performance.now();
+    void flight.then(async (result) => {
+      followed.delete(id);
+      await read();
+      if (stopped || result === "halted") return;
+      if (result === "confirmed" || result === "refused") recover(since);
+      retryRemaining();
+      pollLater();
+    });
+  }
+
+  /**
+   * Annulation déjà écrite sur l'appareil : part tout de suite, sans attendre la file ni le POST
+   * en vol. Le serveur tranche ; un échec revient aux règles de la file.
+   */
+  const cancelNow = (item: OutboxItem) => {
+    if (stopped || isClosed(item)) return;
+    // Retenue ou expirée, ou autre session : la passe applique ses règles.
+    if (isHeld() || isExpired(item) || !ownsSession(owner)) return flush();
+    if (!cancelFlights.has(item.id)) {
+      void sendCancellation(item).then((result) => {
+        if (result !== "confirmed" && result !== "refused") return;
+        if (ownsSession(owner)) onSettled({ failed: result === "refused" });
+      });
+    }
+    followCancellation(item.id);
+  };
+
   /**
    * Vide la file dans l'ordre, jusqu'au premier échec passager. Une demande en pause passe
    * après les autres et n'arrête pas la passe ; chacune est essayée une fois au plus.
@@ -512,7 +635,11 @@ export function startOutbox({
         }
         const now = Date.now();
         const sendable = queued.filter(
-          (x) => !tried.has(x.id) && !isExpired(x) && (isCancelling(x) || !arrived.has(x.id)),
+          (x) =>
+            !tried.has(x.id) &&
+            !cancelFlights.has(x.id) &&
+            !isExpired(x) &&
+            (isCancelling(x) || !arrived.has(x.id)),
         );
         const next =
           sendable.find((x) => !isPaused(x)) ??
@@ -538,28 +665,41 @@ export function startOutbox({
         if (stopped) break;
         if (!item) continue; // Retirée entre-temps.
         // Rien ne s'intercale jusqu'au POST : il ne part jamais après « Annuler ». L'annulation
-        // en cours d'écriture relancera l'envoi.
+        // en cours d'écriture partira d'elle-même (`cancelNow`).
         if (!item.cancelling && (isCancelling(item) || arrived.has(id))) continue;
+        if (item.cancelling && (cancelFlights.has(id) || isClosed(item))) continue;
         // Synchrone avec la lecture du jeton dans `api.ts` : rien ne s'intercale.
         if (!ownsSession(owner)) return halt();
 
+        if (item.cancelling) {
+          const result = await sendCancellation(item);
+          if (result === "halted") return halt();
+          if (result === "paused") continue;
+          if (result === "retry") {
+            await read();
+            releaseAll("queued");
+            emit();
+            return "retry";
+          }
+          settled = true;
+          attempts = 0;
+          if (result === "refused") refused = true;
+          continue;
+        }
+
         lastPost.set(id, performance.now());
         try {
-          if (item.cancelling) {
-            const ticket = ensureCancelled(await cancelByClientRequest(id));
-            settled = true;
-            attempts = 0;
-            await confirmCancelled(item, ticket);
-            continue;
-          }
           const ticket = ensureTicket(await createTicket(item.body));
           // Une seule transaction : une annulation arrivée pendant l'envoi n'est pas perdue.
-          const { after: cancellation } = await updateQueued(item, (x) =>
+          const { before, after: cancellation } = await updateQueued(item, (x) =>
             isCancelling(x) ? toCancellation(x) : null,
           );
           settled = true;
           attempts = 0;
-          if (!cancellation) {
+          if (cancelledIds.has(id) || (!before && cancelSeen.has(id))) {
+            // L'annulation, plus rapide que cette réponse, est déjà réglée et annoncée.
+            release(id, "cancelled");
+          } else if (!cancellation) {
             deliver(ticket, item);
           } else if (ticket.status === "CANCELLED") {
             await confirmCancelled(cancellation, ticket);
@@ -570,24 +710,8 @@ export function startOutbox({
         } catch (error) {
           if (error instanceof ApiClientError && error.status === 401) return halt();
           if (!isDefinitive(error)) {
-            // Un 503 sans en-têtes CORS ou un délai dépassé ressemble à une coupure : seul un
-            // contrôle fait maintenant dit si l'API est joignable.
-            const isNetwork =
-              isNetworkError(error) && (isHeld() || !(await serverAnswers(CHECK_TIMEOUT_MS)));
-            const { after } = await updateQueued(item, (x) => {
-              // Annulée pendant le POST : cet échec n'est pas celui de l'annulation.
-              if (!item.cancelling && isCancelling(x)) return toCancellation(x);
-              const serverFailures = failuresOf(x) + (isNetwork ? 0 : 1);
-              const failure: OutboxItem = {
-                ...x,
-                serverFailures,
-                reason: isNetwork ? "network" : "server",
-              };
-              return isPaused(failure)
-                ? { ...failure, retryAt: Date.now() + backoff(serverFailures - 1) }
-                : failure;
-            });
-            const isConverted = !item.cancelling && after?.cancelling === true;
+            const { isNetwork, after } = await recordFailure(item, error);
+            const isConverted = after?.cancelling === true;
             if (isConverted) tried.delete(id);
             if (!isNetwork && (isConverted || !after || isPaused(after))) {
               release(id, "queued");
@@ -602,16 +726,7 @@ export function startOutbox({
 
           settled = true;
           attempts = 0;
-          if (item.cancelling) {
-            refused = true;
-            if (error.code === "TICKET_ALREADY_CLAIMED") {
-              if (ownsSession(owner)) onTaken(item, claimedStatusIn(error.message));
-              await close(item);
-            } else {
-              await updateQueued(item, (x) => ({ ...x, refusal: error.code }));
-              notifyTabs();
-            }
-          } else if (error.code === "REQUEST_CANCELLED") {
+          if (error.code === "REQUEST_CANCELLED") {
             // Déjà annulée : c'est le résultat voulu, rien à signaler sauf un tap en attente.
             if (cancelRequested.has(id)) {
               await confirmCancelled(item, null);
@@ -658,6 +773,14 @@ export function startOutbox({
       flush,
       Math.min(RETRY_CAP_HIDDEN_MS, Math.max(RETRY_BASE_MS / 2, delay)),
     );
+  };
+
+  /** Rien d'autre à envoyer : une annulation dont l'envoi direct a échoué garde un essai prévu. */
+  const retryRemaining = () => {
+    const isLeft = (x: OutboxItem) =>
+      x.cancelling && !isPaused(x) && !cancelFlights.has(x.id);
+    if (waitingItems().some(isLeft)) retryLater();
+    else retryPausedLater();
   };
 
   /** Envoi retenu : `navigator.onLine` peut se tromper, on interroge le serveur de temps en temps. */
@@ -710,7 +833,7 @@ export function startOutbox({
     } while ((again || (signalled && needsRecovery())) && !stopped && result !== "halted");
     running = false;
     if (result === "retry") retryLater();
-    if (result === "done") retryPausedLater();
+    if (result === "done") retryRemaining();
     if (result === "held") probeLater();
     if (result !== "halted") pollLater();
   };
@@ -761,6 +884,12 @@ export function startOutbox({
   document.addEventListener("visibilitychange", onVisible);
   if (channel) {
     channel.onmessage = (event: MessageEvent<unknown>) => {
+      const cancellation = event.data as { owner?: unknown; cancelling?: unknown } | null;
+      if (cancellation?.owner === owner && typeof cancellation.cancelling === "string") {
+        cancelSeen.add(cancellation.cancelling);
+        release(cancellation.cancelling, "cancelled");
+        return;
+      }
       if (event.data !== owner) return;
       // L'onglet d'origine envoie ; celui-ci prend le relais s'il est fermé.
       void read().then(({ queued }) => {
@@ -784,9 +913,10 @@ export function startOutbox({
     };
     emit();
     await putCancellation(entry);
+    announceCancellation(entry.id);
+    cancelNow(entry);
     notifyTabs();
     await read();
-    flush();
   };
 
   const cancel = async (id: string) => {
@@ -799,10 +929,11 @@ export function startOutbox({
       // `attempted` est écrit avant tout POST, dans la même base pour tous les onglets.
       !x.cancelling && x.attempted === false ? null : toCancellation(x),
     );
+    if (before) announceCancellation(id);
     if (after) {
+      cancelNow(after);
       notifyTabs();
       await read();
-      flush();
     } else if (before) {
       await confirmCancelled(before, null); // Jamais partie : rien à dire au serveur.
     } else if (!cancelledIds.has(id)) {
@@ -870,7 +1001,7 @@ export function startOutbox({
     resend: async (id) => {
       const known = content.queued.find((x) => x.id === id);
       if (!known) return;
-      await updateQueued(known, (x) => ({
+      const { after } = await updateQueued(known, (x) => ({
         ...x,
         resentAt: new Date().toISOString(),
         serverFailures: 0,
@@ -878,10 +1009,11 @@ export function startOutbox({
         reason: undefined,
         refusal: undefined,
       }));
-      if (!isCancelling(known)) fresh.add(id);
+      if (after?.cancelling) cancelNow(after);
+      else fresh.add(id);
       notifyTabs();
       await read();
-      flush();
+      if (!after?.cancelling) flush();
     },
     dismiss: (id) => {
       const known = content.queued.find((x) => x.id === id);
