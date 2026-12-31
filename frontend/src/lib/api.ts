@@ -4,6 +4,7 @@ import type {
   AlternativesResponse,
   ApiErrorCode,
   ApiErrorResponse,
+  CancelByClientRequestResponse,
   CreateProductRequest,
   CreateStaffRequest,
   CreateTicketRequest,
@@ -55,6 +56,8 @@ const API_ERROR_CODES: Record<ApiErrorCode, true> = {
   TICKET_ALREADY_RESOLVED: true,
   TICKET_CONFLICT: true,
   IDEMPOTENCY_KEY_REUSED: true,
+  REQUEST_CANCELLED: true,
+  TICKET_ALREADY_CLAIMED: true,
   INVALID_CREDENTIALS: true,
   RATE_LIMITED: true,
   UNAUTHORIZED: true,
@@ -279,6 +282,17 @@ export function completeTicket(ticketId: number, runnerName?: string): Promise<T
   });
 }
 
+/** Annule une demande par sa clé, même si le serveur ne l'a jamais reçue (§4.22). */
+export function cancelByClientRequest(
+  clientRequestId: string,
+): Promise<CancelByClientRequestResponse> {
+  return request(
+    "POST",
+    `/tickets/by-client-request/${encodeURIComponent(clientRequestId)}/cancel`,
+  );
+}
+
+/** Repli pour un ticket sans `clientRequestId` (§4.13). */
 export function cancelTicket(ticketId: number, associateName: string): Promise<Ticket> {
   return request("POST", `/tickets/${ticketId}/cancel`, { body: { associateName } });
 }

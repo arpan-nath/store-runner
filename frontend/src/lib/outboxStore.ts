@@ -21,12 +21,16 @@ export interface OutboxItem {
   attempted?: boolean;
   /** L'associé a annulé, mais un ticket existe peut-être sur le serveur. */
   cancelling?: boolean;
+  /** Départ du délai d'annulation. Absent avec `cancelling` : version précédente. */
+  cancelRequestedAt?: string;
+  /** Annulation refusée pour une autre raison qu'un ticket déjà pris : l'associé décide. */
+  refusal?: ClientErrorCode;
   /** Échecs serveur depuis le dernier « Renvoyer » ; une coupure réseau ne compte pas. */
   serverFailures?: number;
   /** Prochain essai (ms), une fois la demande sortie de l'ordre d'envoi. */
   retryAt?: number;
   reason?: WaitReason;
-  /** « Renvoyer » : nouveau départ du délai d'expiration. */
+  /** « Renvoyer » ou « Réessayer » : nouveau départ du délai d'expiration. */
   resentAt?: string;
 }
 
@@ -214,6 +218,24 @@ export async function putQueued(item: OutboxItem): Promise<boolean> {
 }
 
 /**
+ * Met une annulation en file, à la place de la demande ou de l'échec de même clé.
+ * N'échoue jamais.
+ */
+export async function putCancellation(item: OutboxItem): Promise<void> {
+  try {
+    await transact("readwrite", (tx) => {
+      tx.objectStore("queue").put(item);
+      tx.objectStore("failed").delete(item.id);
+      return () => undefined;
+    });
+    removeFallback("queue", item.id);
+  } catch {
+    writeFallback("queue", item);
+  }
+  removeFallback("failed", item.id);
+}
+
+/**
  * Une copie de repli suit un refus d'IndexedDB : elle est plus récente que la ligne.
  * Un drapeau levé d'un côté ou de l'autre reste levé.
  */
@@ -224,6 +246,7 @@ function combine(row: OutboxItem, copy: OutboxItem | undefined): OutboxItem {
     ...copy,
     attempted: row.attempted !== false || copy.attempted !== false,
     cancelling: row.cancelling === true || copy.cancelling === true,
+    cancelRequestedAt: copy.cancelRequestedAt ?? row.cancelRequestedAt,
   };
 }
 
@@ -306,19 +329,32 @@ export async function readOutbox(owner: string): Promise<OutboxContent> {
   };
 }
 
-/** Passe une demande de la file aux échecs, en une seule transaction si possible. */
-export async function moveToFailed(item: OutboxItem, code: ClientErrorCode): Promise<void> {
+/**
+ * Passe une demande de la file aux échecs, en une seule transaction si possible. Faux, sans
+ * rien changer, si elle a été annulée ou retirée entre-temps, même depuis un autre onglet.
+ */
+export async function moveToFailed(item: OutboxItem, code: ClientErrorCode): Promise<boolean> {
   const failure: OutboxFailure = { ...item, code };
+  const copy = readFallback("queue").findLast((x) => x.id === item.id);
+  if (copy?.cancelling) return false;
+  let moved = true;
   try {
-    await transact("readwrite", (tx) => {
-      tx.objectStore("failed").put(failure);
-      tx.objectStore("queue").delete(item.id);
-      return () => undefined;
+    moved = await transact("readwrite", (tx) => {
+      const queue = tx.objectStore("queue");
+      const row = queue.get(item.id) as IDBRequest<OutboxItem | undefined>;
+      const canMove = () => (row.result ?? copy) !== undefined && !row.result?.cancelling;
+      row.onsuccess = () => {
+        if (!canMove()) return;
+        tx.objectStore("failed").put(failure);
+        queue.delete(item.id);
+      };
+      return canMove;
     });
   } catch {
     writeFallback("failed", failure);
   }
-  removeFallback("queue", item.id);
+  if (moved) removeFallback("queue", item.id);
+  return moved;
 }
 
 /** Demande livrée, ou échec lu par l'associé. */

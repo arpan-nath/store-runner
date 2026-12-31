@@ -57,6 +57,8 @@ export interface Ticket {
   createdAt: string;
   updatedAt: string;
   resolvedAt: string | null;
+  /** Clé de la demande (§4.6), en minuscules ; `null` pour un ticket créé sans clé. */
+  clientRequestId: string | null;
   /** Vues dénormalisées : absentes de la réponse `/out-of-stock` (§4.8). */
   requestedVariant?: VariantWithProduct;
   alternativeVariant?: VariantWithProduct | null;
@@ -74,6 +76,8 @@ export type ApiErrorCode =
   | "TICKET_ALREADY_RESOLVED"
   | "TICKET_CONFLICT"
   | "IDEMPOTENCY_KEY_REUSED"
+  | "REQUEST_CANCELLED"
+  | "TICKET_ALREADY_CLAIMED"
   | "INVALID_CREDENTIALS"
   | "RATE_LIMITED"
   | "UNAUTHORIZED"
@@ -133,6 +137,11 @@ export interface CreateTicketRequest {
   associateName: string;
   zoneLabel: string;
 }
+
+/** Annulation par clé (§4.22). */
+export type CancelByClientRequestResponse =
+  | { clientRequestId: string; outcome: "CANCELLED"; ticket: Ticket }
+  | { clientRequestId: string; outcome: "CANCELLED_BEFORE_CREATION"; ticket: null };
 
 /** Au moins un des deux champs est requis (§4.4). */
 export type PatchStockRequest =

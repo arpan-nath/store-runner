@@ -15,8 +15,12 @@ export function makeStaff(overrides: Partial<StaffProfile> = {}): StaffProfile {
   };
 }
 
-export function apiError(status: number, code: ClientErrorCode): ApiClientError {
-  return new ApiClientError(status, { code, message: code, timestamp: "t" });
+export function apiError(
+  status: number,
+  code: ClientErrorCode,
+  message: string = code,
+): ApiClientError {
+  return new ApiClientError(status, { code, message, timestamp: "t" });
 }
 
 export function makeVariant(overrides: Partial<Variant> = {}): Variant {
@@ -85,6 +89,7 @@ export function makeTicket(overrides: Partial<Ticket> = {}): Ticket {
     createdAt: "2026-12-26T02:10:00.000Z",
     updatedAt: "2026-12-26T02:10:00.000Z",
     resolvedAt: null,
+    clientRequestId: null,
     requestedVariant: withProduct(makeVariant()),
     alternativeVariant: null,
     ...overrides,

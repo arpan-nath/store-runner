@@ -154,12 +154,12 @@ function AppShell({ children }: { children: ReactNode }) {
             }),
           );
         },
-        failed: ({ item, code, cancelling }) =>
+        failed: ({ item, code }) =>
           app.toast(
             "error",
             app.t("itemNotice", {
               item: app.t("itemLabel", item),
-              reason: cancelling ? app.t("cancelUnconfirmed") : errorLabel(locale, code),
+              reason: errorLabel(locale, code),
             }),
           ),
         cancelled: ({ item }, ticket) =>
@@ -169,12 +169,22 @@ function AppShell({ children }: { children: ReactNode }) {
               ? app.t("ticketCancelled", { number: formatTicketNumber(ticket.ticketNumber) })
               : app.t("queuedCancelled", { item: app.t("itemLabel", item) }),
           ),
-        taken: ({ item }) =>
+        taken: ({ item }, status) =>
           app.toast(
             "error",
             app.t("itemNotice", {
               item: app.t("itemLabel", item),
-              reason: app.t("cancelConflict"),
+              reason: status
+                ? app.t("cancelClaimedStatus", { status: statusLabel(locale, status) })
+                : app.t("cancelClaimed"),
+            }),
+          ),
+        unconfirmed: ({ item }) =>
+          app.toast(
+            "error",
+            app.t("itemNotice", {
+              item: app.t("itemLabel", item),
+              reason: app.t("cancelUnconfirmed"),
             }),
           ),
       }),

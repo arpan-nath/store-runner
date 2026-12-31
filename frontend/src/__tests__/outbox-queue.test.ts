@@ -24,13 +24,16 @@ const down = () => apiError(503, "INTERNAL_ERROR");
 
 let calls: Call[] = [];
 let onCreate: (body: CreateTicketRequest) => Answer | Promise<Answer>;
-let onCancel: (ticketId: number) => Answer | Promise<Answer>;
+let onCancel: (key: string) => Answer | Promise<Answer>;
 let onHealth: () => Answer | Promise<Answer>;
 let tickets: Map<string, Ticket>;
+/** Clés annulées avant la création (§4.22). */
+let cancelledKeys: Set<string>;
 let stopAll: (() => void)[] = [];
 
 /** Serveur idempotent : un ticket par `clientRequestId`. */
 function accept(body: CreateTicketRequest): Response {
+  if (cancelledKeys.has(body.clientRequestId)) return apiError(409, "REQUEST_CANCELLED");
   const known = tickets.get(body.clientRequestId);
   if (known) return json(200, known);
   const id = 100 + tickets.size + 1;
@@ -42,15 +45,43 @@ function accept(body: CreateTicketRequest): Response {
     status: "PENDING",
     createdAt: "t",
     updatedAt: "t",
+    clientRequestId: body.clientRequestId,
   } as Ticket;
   tickets.set(body.clientRequestId, ticket);
   return json(201, ticket);
 }
 
-const cancelled = (ticketId: number) => {
-  const ticket = [...tickets.values()].find((x) => x.id === ticketId);
-  return json(200, { ...ticket, status: "CANCELLED" });
+/** Réponse partie avant l'annulation, reçue après. */
+const ticketOf = (body: CreateTicketRequest) => ({
+  id: 101,
+  storeId: 1,
+  ticketNumber: 1,
+  requestedVariantId: body.requestedVariantId,
+  createdAt: "t",
+  updatedAt: "t",
+  clientRequestId: body.clientRequestId,
+});
+
+const cancelled = (key: string) => {
+  const known = tickets.get(key);
+  if (!known) {
+    cancelledKeys.add(key);
+    return json(200, {
+      clientRequestId: key,
+      outcome: "CANCELLED_BEFORE_CREATION",
+      ticket: null,
+    });
+  }
+  const ticket: Ticket = { ...known, status: "CANCELLED" };
+  tickets.set(key, ticket);
+  return json(200, { clientRequestId: key, outcome: "CANCELLED", ticket });
 };
+const claimed = (status: string) =>
+  json(409, {
+    code: "TICKET_ALREADY_CLAIMED",
+    message: `Le ticket est déjà pris en charge par un runner (statut ${status}).`,
+    timestamp: "t",
+  });
 
 /** Laisse finir IndexedDB et les promesses, sans avancer l'horloge simulée. */
 async function until(check: () => boolean): Promise<void> {
@@ -95,7 +126,9 @@ async function open() {
     },
     onCancelled: (item, ticket) =>
       events.push(`cancelled ${item.body.requestedVariantId} ${ticket?.id ?? "local"}`),
-    onTaken: (item, ticket) => events.push(`taken ${item.body.requestedVariantId} ${ticket.id}`),
+    onTicket: (ticket) => events.push(`ticket ${ticket.requestedVariantId}`),
+    onTaken: (item, status) => events.push(`taken ${item.body.requestedVariantId} ${status}`),
+    onUnconfirmed: (item) => events.push(`unconfirmed ${item.body.requestedVariantId}`),
     onSettled: () => undefined,
   });
   stopAll.push(outbox.stop);
@@ -104,9 +137,10 @@ async function open() {
       { storeId: 1, requestedVariantId: variant, associateName: "Camille", zoneLabel: "Femme" },
       { productName: "Air Max 90", size: String(variant), color: "Noir" },
     );
+  const id = (variant: number) => card(variant)?.id ?? "";
   const card = (variant: number) =>
     view.queued.find((x) => x.body.requestedVariantId === variant);
-  return { outbox, events, failures, send, signIn, card, view: () => view };
+  return { outbox, events, failures, send, signIn, card, id, view: () => view };
 }
 
 const posts = () => calls.filter((x) => x.path === "/tickets");
@@ -129,6 +163,7 @@ beforeEach(async () => {
   vi.spyOn(Math, "random").mockReturnValue(1); // Délai maximal, sans aléa.
   calls = [];
   tickets = new Map();
+  cancelledKeys = new Set();
   onCreate = accept;
   onCancel = cancelled;
   onHealth = offline;
@@ -136,11 +171,11 @@ beforeEach(async () => {
     const path = new URL(url).pathname.replace("/api/v1", "");
     const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
     calls.push({ path, body });
-    const id = /^\/tickets\/(\d+)\/cancel$/.exec(path)?.[1];
+    const key = /^\/tickets\/by-client-request\/([^/]+)\/cancel$/.exec(path)?.[1];
     const answer = await (path === "/health"
       ? onHealth()
-      : id
-        ? onCancel(Number(id))
+      : key
+        ? onCancel(key)
         : onCreate(body as unknown as CreateTicketRequest));
     if (answer instanceof Error) throw answer;
     return answer;
@@ -287,7 +322,7 @@ describe("server failures", () => {
       onCreate = accept;
       onCancel = offline;
       onHealth = healthy;
-      await app.outbox.cancel(app.card(1)?.id ?? "");
+      await app.outbox.cancel(app.id(1));
       await until(() => app.card(1)?.serverFailures === 1);
       expect(app.card(1)?.phase).toBe("cancelling");
       await advance(7_000); // 2 + 4 s
@@ -295,7 +330,7 @@ describe("server failures", () => {
       expect(await app.send(2)).toBe("sent");
       onCancel = cancelled;
       await advance(10_000);
-      expect(app.events).toEqual(["sent 2", "cancelled 1 101"]);
+      expect(app.events).toEqual(["sent 2", "cancelled 1 local"]);
     });
   });
 
@@ -583,7 +618,7 @@ describe("cancel", () => {
   });
 
   it.each(["IndexedDB", "localStorage"])(
-    "keeps the intent across a reload, then replays and cancels (%s)",
+    "keeps the cancellation across a reload, then sends it alone (%s)",
     async (where) => {
       if (where === "localStorage") vi.stubGlobal("indexedDB", undefined);
       // Réponse perdue : le ticket existe, le téléphone ne le sait pas.
@@ -593,14 +628,14 @@ describe("cancel", () => {
       };
       let app = await open();
       await app.send(1);
+      const id = app.id(1);
       setOnLine(false);
-      await app.outbox.cancel(app.card(1)?.id ?? "");
+      await app.outbox.cancel(id);
       expect(app.card(1)?.phase).toBe("cancelling");
       expect(cancels()).toEqual([]);
       app.outbox.stop();
 
-      // Une annulation n'expire pas.
-      vi.setSystemTime(START + 45 * MINUTE);
+      vi.setSystemTime(START + 20 * MINUTE);
       app = await open();
       await until(() => app.card(1)?.phase === "cancelling");
       onCreate = accept;
@@ -608,22 +643,35 @@ describe("cancel", () => {
       online();
       await until(() => app.events.length > 0);
       expect(app.events).toEqual(["cancelled 1 101"]);
-      expect(cancels()).toEqual(["/tickets/101/cancel"]);
-      expect(calls.at(-1)?.body).toEqual({ associateName: "Camille" });
-      expect(posts()).toHaveLength(2);
-      expect(posts()[1]?.body).toEqual(posts()[0]?.body);
-      expect(tickets.size).toBe(1);
+      expect(cancels()).toEqual([`/tickets/by-client-request/${id}/cancel`]);
+      expect(posts()).toHaveLength(1);
       await until(() => app.view().queued.length === 0);
     },
   );
 
-  it("retries /cancel after a transient failure, and keeps the intent on a 401", async () => {
+  it("sends no body, and goes out again after an outage", async () => {
+    onCreate = offline;
+    onCancel = offline;
+    const app = await open();
+    await app.send(1);
+    await app.outbox.cancel(app.id(1));
+    await advance(20_000);
+    expect(cancels().length).toBeGreaterThan(1);
+    expect(app.card(1)).toMatchObject({ phase: "cancelling", reason: "network" });
+    onCancel = cancelled;
+    onHealth = () => json(200, { status: "UP", timestamp: "t" });
+    await advance(2_000);
+    expect(app.events).toEqual(["cancelled 1 local"]);
+    expect(calls.findLast((x) => x.path.endsWith("/cancel"))?.body).toEqual({});
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("retries after a transient failure, and keeps the intent on a 401", async () => {
     onCreate = offline;
     const app = await open();
     await app.send(1);
-    onCreate = accept;
     onCancel = down;
-    await app.outbox.cancel(app.card(1)?.id ?? "");
+    await app.outbox.cancel(app.id(1));
     await until(() => cancels().length === 1);
     await idle();
     expect(app.card(1)).toMatchObject({ phase: "cancelling", serverFailures: 1 });
@@ -636,52 +684,708 @@ describe("cancel", () => {
     onCancel = cancelled;
     app.outbox.flush();
     await until(() => app.events.length > 0);
-    expect(app.events).toEqual(["cancelled 1 101"]);
+    expect(app.events).toEqual(["cancelled 1 local"]);
   });
 
-  it("removes the request when the replay proves that no ticket exists", async () => {
+  it("does not take an unexpected 200 for a confirmation", async () => {
+    onCreate = offline;
+    onCancel = () => json(200, {});
+    const app = await open();
+    await app.send(1);
+    await app.outbox.cancel(app.id(1));
+    await until(() => app.card(1)?.serverFailures === 1);
+    expect(app.card(1)?.phase).toBe("cancelling");
+    expect(app.events).toEqual([]);
+  });
+
+  it("lets later requests through after three failures, then gives up visibly", async () => {
     onCreate = offline;
     const app = await open();
     await app.send(1);
-    onCreate = () => apiError(409, "VARIANT_OUT_OF_STOCK");
-    await app.outbox.cancel(app.card(1)?.id ?? "");
-    await until(() => app.events.length > 0);
+    const id = app.id(1);
+    onCreate = accept;
+    onCancel = down;
+    await app.outbox.cancel(id);
+    await advance(7_000); // 2 + 4 s
+    expect(app.card(1)?.serverFailures).toBeGreaterThanOrEqual(3);
+    expect(await app.send(2)).toBe("sent");
+
+    // Des essais jusqu'au bout, puis plus aucun, même sur un déclencheur explicite.
+    for (let i = 0; i < 29; i += 1) await vi.advanceTimersByTimeAsync(MINUTE);
     await idle();
-    expect(app.events).toEqual(["cancelled 1 local"]);
+    expect(app.card(1)?.phase).toBe("cancelling");
+    await advance(MINUTE);
+    expect(app.card(1)).toMatchObject({ phase: "unconfirmed", item: { productName: "Air Max 90" } });
+    expect(app.events).toEqual(["sent 2", "unconfirmed 1"]);
+    const tried = cancels().length;
+    onCancel = cancelled;
+    online();
+    await advance(5 * MINUTE);
+    expect(cancels()).toHaveLength(tried);
+
+    await app.outbox.resend(id);
+    await until(() => app.events.length === 3);
+    expect(app.events[2]).toBe("cancelled 1 local");
+    expect(new Set(cancels())).toEqual(new Set([`/tickets/by-client-request/${id}/cancel`]));
+    expect(variants()).toEqual([1, 2]);
+  });
+
+  it("stays unconfirmed after a reload, until removed for good", async () => {
+    onCreate = offline;
+    onCancel = down;
+    let app = await open();
+    await app.send(1);
+    await app.outbox.cancel(app.id(1));
+    await idle();
+    app.outbox.stop();
+    vi.setSystemTime(START + 31 * MINUTE);
+    calls = [];
+    app = await open();
+    await until(() => app.card(1)?.phase === "unconfirmed");
+    app.outbox.dismiss(app.id(1));
+    expect(app.view().queued).toEqual([]);
+    await idle();
+    app.outbox.stop();
+    app = await open();
+    await idle();
     expect(app.view()).toEqual({ queued: [], failed: [] });
-    expect(cancels()).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it.each([
-    ["the key was reused", () => apiError(409, "IDEMPOTENCY_KEY_REUSED"), cancelled],
-    ["the role changed", () => apiError(403, "FORBIDDEN"), cancelled],
-    ["/cancel is refused", accept, () => apiError(404, "TICKET_NOT_FOUND")],
-  ])("keeps a durable failure when %s", async (_case, create, cancel) => {
+    ["the role changed", 403, "FORBIDDEN"],
+    ["the key is malformed", 400, "VALIDATION_ERROR"],
+  ])("gives up at once, visibly, when %s", async (_case, status, code) => {
     onCreate = offline;
+    onCancel = () => apiError(status, code);
     let app = await open();
     await app.send(1);
-    onCreate = create;
-    onCancel = cancel;
-    await app.outbox.cancel(app.card(1)?.id ?? "");
-    await until(() => app.failures.length === 1);
+    await app.outbox.cancel(app.id(1));
+    await until(() => app.card(1)?.phase === "unconfirmed");
+    expect(app.events).toEqual(["unconfirmed 1"]);
     app.outbox.stop();
     app = await open();
-    await until(() => app.view().failed.length === 1);
-    expect(app.view().failed[0]?.cancelling).toBe(true);
-    expect(app.view().queued).toEqual([]);
+    await until(() => app.card(1)?.phase === "unconfirmed");
+    expect(app.card(1)?.refusal).toBe(code);
+    await advance(20_000);
+    expect(cancels()).toHaveLength(1);
+    onCancel = cancelled;
+    await app.outbox.resend(app.id(1));
+    await until(() => app.view().queued.length === 0);
+    expect(app.events.at(-1)).toBe("cancelled 1 local");
   });
 
-  it("returns the ticket when the tap lands just after delivery", async () => {
+  it.each([
+    ["FOUND", () => claimed("FOUND"), "FOUND"],
+    ["COMPLETED", () => claimed("COMPLETED"), "COMPLETED"],
+    ["no readable status", () => apiError(409, "TICKET_ALREADY_CLAIMED"), "null"],
+  ])("closes when a runner was faster (%s)", async (_case, answer, status) => {
+    onCreate = offline;
+    onCancel = answer;
+    const app = await open();
+    await app.send(1);
+    await app.outbox.cancel(app.id(1));
+    await until(() => app.events.length > 0);
+    await idle();
+    expect(app.events).toEqual([`taken 1 ${status}`]);
+    expect(app.view()).toEqual({ queued: [], failed: [] });
+  });
+
+  describe("while the POST is in flight", () => {
+    const stored = async () => {
+      const { queued, failed } = await (await import("@/lib/outboxStore")).readOutbox("1:1");
+      return [...queued, ...failed];
+    };
+    /** Demande partie, annulée avant la réponse ; `reply` fait répondre le POST. */
+    async function inFlight() {
+      let reply: (answer: Answer) => void = () => undefined;
+      onCreate = () => new Promise((resolve) => (reply = resolve));
+      const app = await open();
+      const sent = app.send(1);
+      await until(() => posts().length === 1);
+      const body = posts()[0]?.body as unknown as CreateTicketRequest;
+      return { app, sent, id: app.id(1), body, reply: (x: Answer) => reply(x) };
+    }
+    const path = (id: string) => `/tickets/by-client-request/${id}/cancel`;
+
+    it("is stored, then sent at once, although the POST never ends", async () => {
+      const { app, sent, id } = await inFlight();
+      const seen: OutboxItem[] = [];
+      onCancel = async (key) => {
+        seen.push(...((await stored()) as OutboxItem[]));
+        return cancelled(key);
+      };
+      await app.outbox.cancel(id);
+      expect(await sent).toBe("cancelled");
+      await until(() => app.events.length > 0); // Sans avancer l'horloge.
+      expect(cancels()).toEqual([path(id)]);
+      expect(seen).toMatchObject([{ id, cancelling: true }]);
+      expect(app.events).toEqual(["cancelled 1 local"]);
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      await idle();
+      expect(await stored()).toEqual([]);
+      expect(posts()).toHaveLength(1);
+    });
+
+    it("does not wait for the POST of another request", async () => {
+      onCreate = (body) =>
+        body.requestedVariantId === 1 ? down() : new Promise<Answer>(() => undefined);
+      const app = await open();
+      await app.send(1);
+      await advance(3_000); // Trois échecs : la première laisse passer la suivante.
+      void app.send(2);
+      await until(() => variants().at(-1) === 2);
+      await app.outbox.cancel(app.id(1));
+      await until(() => app.events.length > 0);
+      expect(app.events).toEqual(["cancelled 1 local"]);
+      expect(app.card(2)?.phase).toBe("sending");
+    });
+
+    it("does not wait for the lock held by another tab", async () => {
+      onCreate = offline;
+      const app = await open();
+      await app.send(1);
+      const request = vi.fn(() => new Promise(() => undefined));
+      Object.defineProperty(navigator, "locks", { configurable: true, value: { request } });
+      try {
+        app.outbox.flush();
+        await until(() => request.mock.calls.length > 0);
+        await app.outbox.cancel(app.id(1));
+        await until(() => app.events.length > 0);
+        expect(app.events).toEqual(["cancelled 1 local"]);
+        expect(posts()).toHaveLength(1);
+      } finally {
+        Reflect.deleteProperty(navigator, "locks");
+      }
+    });
+
+    it.each<[string, (body: CreateTicketRequest) => Answer]>([
+      ["REQUEST_CANCELLED", accept],
+      ["a late 201", (body) => json(201, { ...ticketOf(body), status: "PENDING" })],
+      ["a late 200, already cancelled", (body) => json(200, { ...ticketOf(body), status: "CANCELLED" })],
+      ["another refusal", () => apiError(409, "VARIANT_OUT_OF_STOCK")],
+      ["a 503", down],
+      ["a network error", offline],
+      ["a 401", () => apiError(401, "UNAUTHORIZED")],
+    ])("stays cancelled, silently, when the POST then gets %s", async (_case, answer) => {
+      const { app, id, body, reply } = await inFlight();
+      await app.outbox.cancel(id);
+      await until(() => app.events.length > 0);
+      const before = app.view();
+      reply(answer(body));
+      await advance(5_000);
+      expect(app.events).toEqual(["cancelled 1 local"]);
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      expect(before).toEqual({ queued: [], failed: [] });
+      expect(await stored()).toEqual([]);
+      expect(cancels()).toEqual([path(id)]);
+      expect(posts()).toHaveLength(1);
+
+      app.signIn(); // Après le 401 ; sans effet sinon.
+      onCreate = accept;
+      app.outbox.flush();
+      expect(await app.send(2)).toBe("sent"); // La suite de la file n'est pas touchée.
+    });
+
+    it("gets CANCELLED when the POST won, before its response arrives", async () => {
+      const { app, id, body, reply } = await inFlight();
+      const answer = accept(body); // Ticket créé, réponse encore en route.
+      await app.outbox.cancel(id);
+      await until(() => app.events.length > 0);
+      expect(app.events).toEqual(["cancelled 1 101"]);
+      reply(answer);
+      await advance(3_000);
+      expect(app.events).toEqual(["cancelled 1 101"]);
+      expect(tickets.get(id)?.status).toBe("CANCELLED");
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      expect(cancels()).toHaveLength(1);
+    });
+
+    it("is not sent twice when the POST ends before the cancellation", async () => {
+      const { app, id, body, reply } = await inFlight();
+      let confirm: () => void = () => undefined;
+      onCancel = (key) => new Promise((resolve) => (confirm = () => resolve(cancelled(key))));
+      await app.outbox.cancel(id);
+      reply(accept(body));
+      await advance(3_000);
+      expect(app.card(1)?.phase).toBe("cancelling");
+      expect(cancels()).toHaveLength(1);
+      confirm();
+      await until(() => app.view().queued.length === 0);
+      await advance(3_000);
+      expect(app.events).toEqual(["ticket 1", "cancelled 1 101"]);
+      expect(cancels()).toHaveLength(1);
+    });
+
+    it("announces once when the POST says REQUEST_CANCELLED before the cancellation answers", async () => {
+      const { app, id, reply } = await inFlight();
+      let fail: () => void = () => undefined;
+      onCancel = () => new Promise((resolve) => (fail = () => resolve(down())));
+      await app.outbox.cancel(id);
+      reply(apiError(409, "REQUEST_CANCELLED"));
+      await until(() => app.events.length > 0);
+      fail(); // Réponse perdue côté serveur, mais l'annulation est prouvée.
+      await advance(5_000);
+      expect(app.events).toEqual(["cancelled 1 local"]);
+      expect(cancels()).toHaveLength(1);
+      expect(await stored()).toEqual([]);
+    });
+
+    it.each<[string, () => Answer]>([
+      ["a network error", offline],
+      ["a 503", down],
+    ])("stays stored after %s, and is retried once the POST ends", async (_case, failure) => {
+      const { app, id, reply } = await inFlight();
+      onCancel = failure;
+      await app.outbox.cancel(id);
+      await until(() => cancels().length === 1);
+      await idle();
+      expect(app.card(1)?.phase).toBe("cancelling");
+      expect(await stored()).toMatchObject([{ id, cancelling: true }]);
+      onCancel = cancelled;
+      reply(offline());
+      await advance(3_000);
+      expect(app.events).toEqual(["cancelled 1 local"]);
+      expect(cancels()).toHaveLength(2);
+      expect(posts()).toHaveLength(1);
+      expect(await stored()).toEqual([]);
+    });
+
+    it("is retried when it fails after the queue has emptied", async () => {
+      const { app, id, body, reply } = await inFlight();
+      let fail: () => void = () => undefined;
+      onCancel = () => new Promise((resolve) => (fail = () => resolve(down())));
+      await app.outbox.cancel(id);
+      reply(accept(body));
+      await advance(3_000); // La passe est finie, plus aucun essai prévu.
+      expect(cancels()).toHaveLength(1);
+      onCancel = cancelled;
+      fail();
+      await advance(3_000);
+      expect(app.events).toEqual(["ticket 1", "cancelled 1 101"]);
+      expect(cancels()).toHaveLength(2);
+    });
+
+    it("is retried by the next instance when the first one stopped meanwhile", async () => {
+      const { app, id, reply } = await inFlight();
+      let fail: () => void = () => undefined;
+      onCancel = () => new Promise((resolve) => (fail = () => resolve(down())));
+      await app.outbox.cancel(id);
+      app.outbox.stop();
+      // Même graphe de modules : nouveau jeton, pas un rechargement.
+      const { startOutbox } = await import("@/lib/outbox");
+      const events: string[] = [];
+      const next = startOutbox({
+        owner: "1:1",
+        onChange: () => undefined,
+        onDelivered: () => events.push("sent"),
+        onFailed: () => events.push("failed"),
+        onCancelled: () => events.push("cancelled"),
+        onTicket: () => undefined,
+        onTaken: () => events.push("taken"),
+        onUnconfirmed: () => events.push("unconfirmed"),
+        onSettled: () => undefined,
+      });
+      stopAll.push(next.stop);
+      reply(offline()); // Libère la file : la nouvelle passe saute l'annulation en vol.
+      await idle();
+      expect(cancels()).toHaveLength(1);
+      onCancel = cancelled;
+      fail();
+      await advance(3_000);
+      expect(cancels()).toHaveLength(2);
+      expect(events).toEqual(["cancelled"]);
+      expect(await stored()).toEqual([]);
+    });
+
+    it("closes when a runner was faster, whatever the POST says later", async () => {
+      const { app, id, body, reply } = await inFlight();
+      const answer = accept(body);
+      onCancel = () => claimed("FOUND");
+      await app.outbox.cancel(id);
+      await until(() => app.events.length > 0);
+      reply(answer);
+      await advance(3_000);
+      expect(app.events).toEqual(["taken 1 FOUND"]);
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      expect(cancels()).toHaveLength(1);
+    });
+
+    it("gives up visibly on another refusal, and Retry does not wait either", async () => {
+      const { app, id } = await inFlight();
+      onCancel = () => apiError(403, "FORBIDDEN");
+      await app.outbox.cancel(id);
+      await until(() => app.card(1)?.phase === "unconfirmed");
+      expect(app.events).toEqual(["unconfirmed 1"]);
+      onCancel = cancelled;
+      await app.outbox.resend(id);
+      await until(() => app.events.length === 2);
+      expect(app.events[1]).toBe("cancelled 1 local");
+    });
+
+    it("is kept, not sent, once another member has signed in", async () => {
+      const { app, id } = await inFlight();
+      const { saveSession } = await import("@/lib/session");
+      const { makeStaff, TOKEN } = await import("./fixtures");
+      saveSession({ token: TOKEN, expiresAt: "", staff: makeStaff({ id: 2 }) });
+      await app.outbox.cancel(id);
+      await idle();
+      expect(cancels()).toEqual([]);
+      expect(await stored()).toMatchObject([{ id, cancelling: true }]);
+    });
+
+    it.each([
+      ["is held while the device is offline", false],
+      ["is sent although the browser says offline, once the network is proven", true],
+    ])("%s", async (_case, isProven) => {
+      const { app, id } = await inFlight();
+      setOnLine(false);
+      if (isProven) app.outbox.trustNetwork();
+      await app.outbox.cancel(id);
+      await idle();
+      expect(cancels()).toEqual(isProven ? [path(id)] : []);
+      if (!isProven) expect(await stored()).toMatchObject([{ id, cancelling: true }]);
+    });
+  });
+
+  it("never sends the creation once cancelled, at any point of the first send", async () => {
+    // « Annuler » touché après n tours de boucle : avant, pendant ou après l'écriture du drapeau.
+    for (let turns = 0; turns < 25; turns += 1) {
+      const app = await open();
+      calls = [];
+      const variant = turns + 1;
+      void app.send(variant);
+      await until(() => app.card(variant) !== undefined || posts().length > 0);
+      const id = app.id(variant) || String(posts()[0]?.body.clientRequestId);
+      for (let i = 0; i < turns; i += 1) await turn();
+      const before = posts().length;
+      await app.outbox.cancel(id);
+      await until(() => app.events.some((x) => x.startsWith(`cancelled ${variant} `)));
+      await idle();
+      expect(posts()).toHaveLength(before);
+      expect(tickets.get(id)?.status ?? "CANCELLED").toBe("CANCELLED");
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      app.outbox.stop();
+    }
+  });
+
+  it("does not let another tab send a request cancelled here", async () => {
+    setOnLine(false);
+    const here = await open();
+    await here.send(1);
+    const other = await open();
+    await until(() => other.card(1) !== undefined);
+    await here.outbox.cancel(here.id(1));
+    setOnLine(true);
+    online();
+    other.outbox.flush();
+    await idle();
+    expect(posts()).toEqual([]);
+  });
+
+  describe("when another tab writes the cancellation, without a word to this one", () => {
+    async function cancelElsewhere(item: OutboxItem) {
+      const store = await import("@/lib/outboxStore");
+      await store.updateQueued(item, (x) => ({
+        ...x,
+        cancelling: true,
+        cancelRequestedAt: new Date().toISOString(),
+      }));
+    }
+
+    it.each([
+      ["succeeds", accept, "cancelled 1 101"],
+      ["fails", down, "cancelled 1 local"],
+    ])("sends it right after a POST that %s", async (_case, answer, event) => {
+      let reply: () => void = () => undefined;
+      onCreate = (body) => new Promise((resolve) => (reply = () => resolve(answer(body))));
+      const app = await open();
+      void app.send(1);
+      await until(() => posts().length === 1);
+      await cancelElsewhere(app.card(1) as OutboxItem);
+      reply();
+      await until(() => cancels().length === 1); // Sans avancer l'horloge.
+      await until(() => app.events.at(-1) === event);
+      expect(posts()).toHaveLength(1);
+    });
+
+    it.each<[string, (body: CreateTicketRequest) => Answer]>([
+      ["a late 201", (body) => json(201, { ...ticketOf(body), status: "PENDING" })],
+      ["a refusal", () => apiError(409, "VARIANT_OUT_OF_STOCK")],
+    ])("stays silent on %s once that tab has settled it", async (_case, answer) => {
+      let reply: () => void = () => undefined;
+      onCreate = (body) => new Promise((resolve) => (reply = () => resolve(answer(body))));
+      const app = await open();
+      void app.send(1);
+      await until(() => posts().length === 1);
+      const item = app.card(1) as OutboxItem;
+      await cancelElsewhere(item);
+      const channel = new BroadcastChannel("store-runner:outbox");
+      channel.postMessage("1:1");
+      await until(() => app.card(1)?.phase === "cancelling");
+      const store = await import("@/lib/outboxStore");
+      await store.removeFromOutbox(item.id);
+      channel.close();
+      reply();
+      await advance(3_000);
+      expect(app.events).toEqual([]);
+      expect(app.view()).toEqual({ queued: [], failed: [] });
+      expect(await store.readOutbox("1:1")).toMatchObject({ queued: [], failed: [] });
+    });
+
+    it("does not lose it when the ticket arrives", async () => {
+      onCreate = (body) => {
+        accept(body);
+        return offline();
+      };
+      const app = await open();
+      await app.send(1);
+      await cancelElsewhere(app.card(1) as OutboxItem);
+      app.outbox.observe([...tickets.values()]);
+      await advance(3_000);
+      expect(app.events).toEqual(["cancelled 1 101"]);
+      expect(posts()).toHaveLength(1);
+    });
+  });
+
+  describe("from another tab, while this one has the POST in flight", () => {
+    /** Un seul verrou pour les deux onglets, comme le navigateur. */
+    function shareLock() {
+      let tail: Promise<unknown> = Promise.resolve();
+      const lock = { held: 0, waiting: 0 };
+      const request = (_name: string, _options: unknown, task: () => Promise<unknown>) => {
+        lock.waiting += 1;
+        const run = tail.then(async () => {
+          lock.waiting -= 1;
+          lock.held += 1;
+          try {
+            return await task();
+          } finally {
+            lock.held -= 1;
+          }
+        });
+        tail = run.catch(() => undefined);
+        return run;
+      };
+      Object.defineProperty(navigator, "locks", { configurable: true, value: { request } });
+      return lock;
+    }
+    afterEach(() => void Reflect.deleteProperty(navigator, "locks"));
+
+    const stored = async () => {
+      const { queued, failed } = await (await import("@/lib/outboxStore")).readOutbox("1:1");
+      return [...queued, ...failed];
+    };
+
+    /** A envoie, son POST reste en vol sous le verrou ; B, modules séparés, attend ce verrou. */
+    async function twoTabs() {
+      const lock = shareLock();
+      let reply: (answer: Answer) => void = () => undefined;
+      onCreate = () => new Promise((resolve) => (reply = resolve));
+      const a = await open();
+      const sent = a.send(1);
+      await until(() => posts().length === 1);
+      const b = await open();
+      await until(() => b.card(1) !== undefined && lock.waiting === 1);
+      expect(lock.held).toBe(1);
+      const body = posts()[0]?.body as unknown as CreateTicketRequest;
+      return { a, b, sent, lock, body, id: a.id(1), reply: (x: Answer) => reply(x) };
+    }
+
+    async function expectSettled({ a, b, sent, id }: Awaited<ReturnType<typeof twoTabs>>) {
+      expect(await sent).toBe("cancelled");
+      await advance(20_000); // Rien ne réapparaît, rien ne repart.
+      expect(a.view()).toEqual({ queued: [], failed: [] });
+      expect(b.view()).toEqual({ queued: [], failed: [] });
+      expect(await stored()).toEqual([]);
+      expect(a.events).toEqual([]); // Ni envoi, ni échec : B a tout annoncé.
+      expect(posts()).toHaveLength(1);
+      expect(cancels()).toEqual([`/tickets/by-client-request/${id}/cancel`]);
+    }
+
+    it.each<[string, boolean, (body: CreateTicketRequest) => Answer, string]>([
+      ["409 REQUEST_CANCELLED", false, accept, "cancelled 1 local"],
+      ["a late 201, the creation having won", true, accept, "cancelled 1 101"],
+    ])("goes out at once; both tabs end empty after %s", async (_case, isCreated, answer, event) => {
+      const tabs = await twoTabs();
+      const { a, b, lock, body, id, reply } = tabs;
+      // Création gagnante : ticket déjà créé, réponse encore en route.
+      const late = isCreated ? answer(body) : null;
+      await b.outbox.cancel(id);
+      await until(() => b.events.length > 0); // Sans avancer l'horloge.
+      expect(b.events).toEqual([event]);
+      expect(cancels()).toHaveLength(1);
+      expect(lock).toEqual({ held: 1, waiting: 1 }); // POST de A toujours en vol.
+      await until(() => a.view().queued.length === 0);
+
+      reply(late ?? answer(body));
+      await expectSettled(tabs);
+      expect(b.events).toEqual([event]);
+      expect(lock).toEqual({ held: 0, waiting: 0 });
+    });
+
+    it.each<[string, () => Answer]>([
+      ["another refusal", () => apiError(409, "VARIANT_OUT_OF_STOCK")],
+      ["a 503", down],
+      ["a network error", offline],
+    ])("stays silent when the POST then gets %s", async (_case, answer) => {
+      const tabs = await twoTabs();
+      await tabs.b.outbox.cancel(tabs.id);
+      await until(() => tabs.b.events.length > 0);
+      tabs.reply(answer());
+      await expectSettled(tabs);
+      expect(tabs.b.events).toEqual(["cancelled 1 local"]);
+    });
+
+    it("stays silent when the CANCELLED ticket arrives before the response", async () => {
+      const tabs = await twoTabs();
+      const { a, b, body, id, reply } = tabs;
+      const late = accept(body);
+      await b.outbox.cancel(id);
+      await until(() => b.events.length > 0);
+      a.outbox.observe([...tickets.values()]);
+      await idle();
+      reply(late);
+      await expectSettled(tabs);
+      expect(b.events).toEqual(["cancelled 1 101"]);
+    });
+
+    it("does not report as sent a request cancelled before its POST", async () => {
+      const { a, b, body, reply } = await twoTabs();
+      const next = a.send(2);
+      await until(() => b.card(2) !== undefined);
+      await b.outbox.cancel(b.id(2));
+      expect(await next).toBe("cancelled");
+      onCreate = accept;
+      reply(accept(body));
+      await advance(3_000);
+      expect(variants()).toEqual([1]);
+      expect(a.events).toEqual(["sent 1"]);
+      expect(b.events).toEqual(["cancelled 2 local"]);
+      expect(cancels()).toEqual([]);
+      expect(await stored()).toEqual([]);
+    });
+  });
+
+  it("cancels on the server when the tap lands just after delivery", async () => {
     const app = await open();
     let release: () => void = () => undefined;
     onCreate = (body) =>
       new Promise((resolve) => (release = () => resolve(accept(body))));
     const sent = app.send(1);
     await until(() => posts().length === 1);
-    const id = app.card(1)?.id ?? "";
+    const id = app.id(1);
     release();
     expect(await sent).toBe("sent");
-    expect(await app.outbox.cancel(id)).toMatchObject({ id: 101 });
+    await app.outbox.cancel(id);
+    await until(() => app.events.includes("cancelled 1 101"));
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("is silent when the server says that the request was already cancelled", async () => {
+    onCreate = offline;
+    const app = await open();
+    await app.send(1);
+    cancelledKeys.add(app.id(1));
+    onCreate = accept;
+    online();
+    await until(() => app.view().queued.length === 0);
+    await idle();
+    expect(app.events).toEqual([]);
+    expect(app.view()).toEqual({ queued: [], failed: [] });
+    await advance(20_000);
+    expect(posts()).toHaveLength(2);
+  });
+});
+
+describe("a ticket with the same key arrives", () => {
+  /** Demande créée sur le serveur, réponse perdue. */
+  async function lost() {
+    onCreate = (body) => {
+      accept(body);
+      return offline();
+    };
+    const app = await open();
+    await app.send(1);
+    return { app, id: app.id(1), ticket: tickets.get(app.id(1)) as Ticket };
+  }
+
+  it("removes the waiting request, once, and never replays it", async () => {
+    const { app, ticket } = await lost();
+    app.outbox.observe([{ ...ticket, clientRequestId: app.id(1).toUpperCase() }]);
+    app.outbox.observe([ticket]);
+    await until(() => app.view().queued.length === 0);
+    await advance(20_000);
+    expect(app.events).toEqual(["sent 1"]);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("removes an expired request, even if the ticket came before the queue was read", async () => {
+    let { app } = await lost();
+    const [ticket] = tickets.values();
+    app.outbox.stop();
+    vi.setSystemTime(START + 31 * MINUTE);
+    app = await open();
+    app.outbox.observe([ticket as Ticket]);
+    await until(() => app.events.length > 0);
+    expect(app.events).toEqual(["sent 1"]);
+    expect(app.view().queued).toEqual([]);
+  });
+
+  it("announces the delivery once when the event beats the response", async () => {
+    let reply: () => void = () => undefined;
+    onCreate = (body) => {
+      const answer = accept(body);
+      return new Promise((resolve) => (reply = () => resolve(answer)));
+    };
+    const app = await open();
+    const sent = app.send(1);
+    await until(() => posts().length === 1);
+    app.outbox.observe([...tickets.values()]);
+    expect(await sent).toBe("sent");
+    reply();
+    await idle();
+    expect(app.events).toEqual(["sent 1"]);
+  });
+
+  it("keeps an unconfirmed cancellation, until the ticket is CANCELLED", async () => {
+    const { app, id, ticket } = await lost();
+    onCancel = down;
+    await app.outbox.cancel(id);
+    await until(() => cancels().length === 1);
+    app.outbox.observe([ticket]);
+    await idle();
+    expect(app.card(1)?.phase).toBe("cancelling");
+    await advance(2_000);
+    expect(cancels().length).toBeGreaterThan(1);
+
+    app.outbox.observe([{ ...ticket, status: "CANCELLED" }]);
+    app.outbox.observe([ticket]); // Message tardif.
+    await until(() => app.view().queued.length === 0);
+    const tried = cancels().length;
+    await advance(20_000);
+    expect(app.events).toEqual(["cancelled 1 101"]);
+    expect(cancels()).toHaveLength(tried);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it("cancels a displayed ticket by its key, durably", async () => {
+    let app = await open();
+    await app.send(1);
+    const [ticket] = tickets.values();
+    onCancel = offline;
+    const item = { productName: "Air Max 90", size: "1", color: "Noir" };
+    await app.outbox.cancelDelivered(ticket as Ticket, item);
+    await app.outbox.cancelDelivered(ticket as Ticket, item);
+    expect(app.view().queued).toHaveLength(1);
+    app.outbox.stop();
+    app = await open();
+    await until(() => app.card(1)?.phase === "cancelling");
+    onCancel = cancelled;
+    online();
+    await until(() => app.events.length > 0);
+    expect(app.events).toEqual(["cancelled 1 101"]);
+    expect(posts()).toHaveLength(1);
   });
 });
 
@@ -778,6 +1482,31 @@ describe("storage", () => {
     setOnLine(true);
     online();
     await until(() => app.events.length > 0);
-    expect(app.events).toEqual(["cancelled 1 101"]);
+    expect(app.events).toEqual(["cancelled 1 local"]);
+    expect(posts()).toEqual([]);
+  });
+
+  it("gives a cancellation from the previous version its full delay", async () => {
+    const store = await import("@/lib/outboxStore");
+    await store.putQueued({ ...item, attempted: true, cancelling: true, serverFailures: 9 });
+    vi.setSystemTime(START + 45 * MINUTE);
+    onCancel = down;
+    const app = await open();
+    await until(() => cancels().length === 1);
+    expect(app.card(1)?.phase).toBe("cancelling");
+    app.outbox.stop();
+    vi.setSystemTime(START + 76 * MINUTE);
+    const later = await open();
+    await until(() => later.card(1)?.phase === "unconfirmed");
+    expect(posts()).toEqual([]);
+  });
+
+  it("does not turn a cancelled request into a failure", async () => {
+    const store = await import("@/lib/outboxStore");
+    await store.putQueued({ ...item, attempted: true, cancelling: true });
+    expect(await store.moveToFailed(item, "VARIANT_OUT_OF_STOCK")).toBe(false);
+    const { queued, failed } = await store.readOutbox("1:1");
+    expect(queued[0]?.cancelling).toBe(true);
+    expect(failed).toEqual([]);
   });
 });

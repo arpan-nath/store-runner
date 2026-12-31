@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FloorView } from "@/components/FloorView";
 import {
   ApiClientError,
+  cancelByClientRequest,
   cancelTicket,
   createTicket,
   getProducts,
@@ -23,7 +24,9 @@ vi.mock("@/lib/api", async (importOriginal) => {
     getProducts: vi.fn(),
     getTickets: vi.fn(),
     createTicket: vi.fn(),
+    getHealth: () => Promise.reject(new TypeError("Failed to fetch")),
     cancelTicket: vi.fn(),
+    cancelByClientRequest: vi.fn(),
     respondToAlternative: vi.fn(),
   };
 });
@@ -33,6 +36,7 @@ const catalogue = { products: [makeProduct()] };
 beforeEach(() => {
   vi.mocked(createTicket).mockReset();
   vi.mocked(cancelTicket).mockReset();
+  vi.mocked(cancelByClientRequest).mockReset();
   vi.mocked(respondToAlternative).mockReset();
 });
 
@@ -182,7 +186,25 @@ describe("one-tap cancel", () => {
   const LATER = "2026-12-26T02:15:00.000Z";
   const cancelButton = { name: "Annuler la demande #017" };
 
-  it("cancels a PENDING ticket and removes it from the queue", async () => {
+  it("cancels a PENDING ticket by its request key", async () => {
+    const key = "3f2b8c1e-9d47-4a6b-8e15-0c7a52d9f318";
+    const ticket = makeTicket({ clientRequestId: key });
+    vi.mocked(cancelByClientRequest).mockResolvedValue({
+      clientRequestId: key,
+      outcome: "CANCELLED",
+      ticket: { ...ticket, status: "CANCELLED", updatedAt: LATER, resolvedAt: LATER },
+    });
+    await renderApp(<FloorView />, { ...catalogue, tickets: [ticket] });
+    await userEvent.dblClick(await screen.findByRole("button", cancelButton));
+
+    expect(await screen.findByText("Demande #017 annulée")).toBeInTheDocument();
+    expect(cancelByClientRequest).toHaveBeenCalledExactlyOnceWith(key);
+    expect(cancelTicket).not.toHaveBeenCalled();
+    expect(createTicket).not.toHaveBeenCalled();
+    expect(screen.queryByText("#017")).not.toBeInTheDocument();
+  });
+
+  it("cancels a PENDING ticket without a key by its id, and removes it from the queue", async () => {
     vi.mocked(cancelTicket).mockResolvedValue(
       makeTicket({ status: "CANCELLED", updatedAt: LATER, resolvedAt: LATER }),
     );
